@@ -785,8 +785,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = DateNL;
 // Starting rules for a new list. The owner's own rules live in the database (meta/settings.criteria), not in this code.
 const DEFAULT_CRITERIA = [
   'URGENT',
-  '1. Due today or overdue: urgent, and first in line.',
-  '2. Due within the next 7 days: urgent, but ranked below today.',
+  '1. Overdue or due today: urgent, first in line. Due tomorrow: urgent too, ranked below today.',
+  '2. Due later than tomorrow: not urgent yet. It waits in "Decide when you will do it" and moves in on its own when its day comes.',
+  '2b. A big task (a test, an application, a form) gets a start date a few days before its deadline; from that day it is urgent.',
   '3. Anything whose price or availability gets worse the longer I wait (flights, hotels, buses, rental cars, restaurant reservations, tickets, insurance): urgent now, even when the date is far away.',
   '4. Anything that needs an answer from my family, or that someone is waiting on me for: urgent now.',
   '5. No date and none of the above: not urgent.',
@@ -799,7 +800,7 @@ const DEFAULT_CRITERIA = [
   '5. Health, and promises made to other people: important.',
   '6. Errands, shopping, ideas, someday notes, and the Claude queue: not important unless I say so.',
 ].join('\n');
-const DEFAULTS = { displayName: '', dateFormat: 'DMY', urgentDays: 7, criteria: DEFAULT_CRITERIA, layouts: { today: 'board' }, sorts: {}, showDone: {}, autoClassify: true };
+const DEFAULTS = { displayName: '', dateFormat: 'DMY', urgentDays: 1, criteria: DEFAULT_CRITERIA, layouts: { today: 'board' }, sorts: {}, showDone: {}, autoClassify: true };
 const COLS = ['tasks', 'projects', 'sections', 'labels', 'filters'];
 const S = { phase: 'boot', slow: false, dead: false, db: null, v: 0, settings: { ...DEFAULTS }, hasSettings: false, review: null, caps: {}, auth: null, install: null };
 const base = {}, pend = {};
@@ -1067,17 +1068,20 @@ function ruleEis(t) {
   return { important: imp, urgent: 'auto', cat: 'other', reason: imp ? 'Flagged P' + t.priority : 'No rule matched yet', by: 'rules' };
 }
 function eisOf(t, today) {
-  const e = t.eis || ruleEis(t), win = S.settings.urgentDays == null ? 7 : S.settings.urgentDays;
+  const e = t.eis || ruleEis(t), win = S.settings.urgentDays == null ? 1 : S.settings.urgentDays;
   const ds = [t.due && t.due.date, t.deadline].filter(Boolean);
   const n = ds.length ? Math.min(...ds.map(d => diffDays(d, today))) : null;
+  // startBy: the day work has to begin on a big task (set by Claude in the nightly review), so its deadline never surprises
+  const start = t.startBy && /^\d{4}-\d\d-\d\d$/.test(t.startBy) && t.startBy <= today && (n == null || n > win) ? t.startBy : null;
   let urgent, tier;
   if (e.urgent === 'no') { urgent = false; tier = 3; }
   else if (n != null && n <= 0) { urgent = true; tier = 0; }
   else if (e.urgent === 'yes') { urgent = true; tier = 1; }
   else if (n != null && n <= win) { urgent = true; tier = 2; }
+  else if (start) { urgent = true; tier = 2; }
   else { urgent = false; tier = 3; }
   const important = !!e.important;
-  return { q: important ? (urgent ? 1 : 2) : (urgent ? 3 : 4), urgent, important, tier, n, cat: CATS[e.cat] ? e.cat : 'other', reason: e.reason || '', by: e.by || 'rules', mode: e.urgent || 'auto', sorted: !!t.eis };
+  return { q: important ? (urgent ? 1 : 2) : (urgent ? 3 : 4), urgent, important, tier, n, cat: CATS[e.cat] ? e.cat : 'other', reason: e.reason || '', by: e.by || 'rules', mode: e.urgent || 'auto', sorted: !!t.eis, start: tier === 2 && start ? start : null };
 }
 function eisCmp(a, b) {
   if (a.e.tier !== b.e.tier) return a.e.tier - b.e.tier;
@@ -1103,7 +1107,7 @@ function queueClassify(id) {
   classifyTimer = setTimeout(() => { const ids = [...classifyQ]; classifyQ.clear(); classifyTasks(ids, { tier: 'quick' }).catch(() => {}); }, 1800);
 }
 function classifyPrompt(rows) {
-  const today = todayYmd(), win = S.settings.urgentDays == null ? 7 : S.settings.urgentDays;
+  const today = todayYmd(), win = S.settings.urgentDays == null ? 1 : S.settings.urgentDays;
   return [
     "You sort one person's to-do list into an Eisenhower matrix. Apply THEIR rules below exactly. Where the rules are silent, judge by what moves their goals forward.",
     '', 'THEIR RULES', S.settings.criteria || DEFAULT_CRITERIA, '',
@@ -2177,6 +2181,7 @@ function MatrixTask({ r, no }) {
         ${di ? html`<span class=${'m due ' + di.cls}><${Ic} n="cal" s=${12}/><span>${di.text}</span>${t.due.recurring ? html`<${Ic} n="repeat" s=${11}/>` : null}</span>` : null}
         ${cat ? html`<span class="tag">${cat}</span>` : null}
         ${e.mode === 'yes' && e.tier === 1 && e.cat !== 'money' && e.cat !== 'father' ? html`<span class="tag">Urgent by rule</span>` : null}
+        ${e.start ? html`<span class="tag">Start now</span>` : null}
         ${e.by === 'user' ? html`<span class="tag lock" title="You placed this one. Claude will not move it."><${Ic} n="lock" s=${12}/></span>` : null}
         ${par ? html`<span class="m"><${Ic} n="sub" s=${12}/><span>${clip(par.content || '', 28)}</span></span>` : null}
         ${t.projectId && t.projectId !== 'inbox' ? html`<span class="m"><span>${projName(t.projectId)}</span></span>` : null}
@@ -2187,9 +2192,9 @@ function MatrixTask({ r, no }) {
 }
 // One quadrant. `block` = a square of the 4-block picture (also used enlarged), otherwise a section of the list.
 function Quadrant({ q, rows, focus, onFocus, block }) {
-  const [on, setOn] = useState(false), key = 'mq' + q, shut = !block && SHUT.has(key), win = S.settings.urgentDays == null ? 7 : S.settings.urgentDays;
+  const [on, setOn] = useState(false), key = 'mq' + q, shut = !block && SHUT.has(key), win = S.settings.urgentDays == null ? 1 : S.settings.urgentDays;
   const urgentQ = q === 1 || q === 3, groups = [];
-  if (urgentQ) { const names = { 0: 'Today and overdue', 1: 'Urgent by your rules', 2: 'Within ' + win + ' days' }; for (const r of rows) { const g = groups[groups.length - 1]; if (g && g.k === r.e.tier) g.list.push(r); else groups.push({ k: r.e.tier, name: names[r.e.tier], list: [r] }); } }
+  if (urgentQ) { const names = { 0: 'Today and overdue', 1: 'Urgent by your rules', 2: win === 0 ? 'Time to start' : win === 1 ? 'Tomorrow, or time to start' : 'Within ' + win + ' days, or time to start' }; for (const r of rows) { const g = groups[groups.length - 1]; if (g && g.k === r.e.tier) g.list.push(r); else groups.push({ k: r.e.tier, name: names[r.e.tier], list: [r] }); } }
   else { const dated = rows.filter(r => r.e.n != null), rest = rows.filter(r => r.e.n == null); if (dated.length) groups.push({ k: 'd', name: rest.length ? 'Has a date' : null, list: dated }); if (rest.length) groups.push({ k: 'n', name: dated.length ? 'No date yet' : null, list: rest }); }
   let no = 0;
   const add = e => { e.stopPropagation(); UI.quickAdd({ quadrant: q }); }, name = block ? BLOCK[q][0] : QUAD[q].name;
@@ -2260,7 +2265,7 @@ function TaskDetail({ id, close }) {
   useEffect(() => { if (!t) close(); }, [!t]);
   if (!t) return null;
   const p = projOf(t.projectId), sec = t.sectionId && S.sections.get(t.sectionId), par = t.parentId && S.tasks.get(t.parentId), kids = kidsOf(id), head = isHeading(t);
-  const e = eisOf(t, today), di = dueInfo(t.due, st), win = st.urgentDays == null ? 7 : st.urgentDays;
+  const e = eisOf(t, today), di = dueInfo(t.due, st), win = st.urgentDays == null ? 1 : st.urgentDays;
   const startEdit = which => { setTi(t.content || ''); setDe(t.description || ''); setEdit(which); };
   const save = () => {
     if (!edit) return; const c = ti.trim() || t.content, d = de.trim();
@@ -2271,7 +2276,7 @@ function TaskDetail({ id, close }) {
   const keys = ev => { if (ev.isComposing || ev.keyCode === 229) return; if (ev.key === 'Escape') { ev.stopPropagation(); setEdit(null); } else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey || ev.target === tRef.current)) { ev.preventDefault(); save(); } };
   const post = () => { if (cm.trim()) { A.addComment(id, cm); setCm(''); } };
   const why = e.by === 'user' ? 'You placed it here, so Claude leaves it alone.'
-    : (e.reason ? e.reason.replace(/\.$/, '') + '. ' : '') + (e.tier === 0 ? 'Urgent: due today or overdue.' : e.tier === 1 ? 'Urgent by your rules, whatever the date.' : e.tier === 2 ? 'Urgent: due within ' + win + ' days.' : e.mode === 'no' ? 'Marked not time-critical.' : e.n != null ? 'Not urgent yet: due in ' + e.n + ' days.' : 'Not urgent: no date.');
+    : (e.reason ? e.reason.replace(/\.$/, '') + '. ' : '') + (e.tier === 0 ? 'Urgent: due today or overdue.' : e.tier === 1 ? 'Urgent by your rules, whatever the date.' : e.tier === 2 && e.start ? 'Urgent: time to start, so the deadline does not surprise you (start date ' + fmtDay(e.start, st, true) + ').' : e.tier === 2 ? (win === 1 ? 'Urgent: due tomorrow.' : 'Urgent: due within ' + win + ' days.') : e.mode === 'no' ? 'Marked not time-critical.' : e.n != null ? 'Not urgent yet: due in ' + e.n + ' days.' : 'Not urgent: no date.');
   const [going, go2] = [false, () => A.toggleTask(id)];
   const stat = statusOf(t), tl = head ? [] : timelineOf(t), stale = head ? 0 : storyStale(t);
   const statMenu = ev => UI.pop(ev.currentTarget, c => html`<div class="menu">
@@ -2524,7 +2529,7 @@ function SettingsModal({ section, close }) {
       <div class="line"><label for="set-df">Date format</label><select id="set-df" class="fld" onChange=${e => setSettings({ dateFormat: e.target.value })}>
         <option value="DMY" selected=${st.dateFormat !== 'MDY'}>10 Nov</option><option value="MDY" selected=${st.dateFormat === 'MDY'}>Nov 10</option></select></div>
       <div class="line"><label for="set-ud">A task counts as urgent when it is due within</label><select id="set-ud" class="fld" onChange=${e => setSettings({ urgentDays: +e.target.value })}>
-        ${[[0, 'today only'], [3, '3 days'], [7, '7 days'], [14, '14 days']].map(([n, l]) => html`<option value=${n} selected=${(st.urgentDays == null ? 7 : st.urgentDays) === n}>${l}</option>`)}</select></div>
+        ${[[0, 'today only'], [1, 'today and tomorrow'], [3, '3 days'], [7, '7 days'], [14, '14 days']].map(([n, l]) => html`<option value=${n} selected=${(st.urgentDays == null ? 1 : st.urgentDays) === n}>${l}</option>`)}</select></div>
       ${GSD ? null : html`<div class="line"><label for="set-ac">Let Claude sort each task you add or rename</label><input id="set-ac" type="checkbox" checked=${st.autoClassify !== false} onChange=${e => setSettings({ autoClassify: e.target.checked })}/></div>`}
 
       <h3 id="set-rules">Matrix rules</h3>
