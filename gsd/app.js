@@ -2419,10 +2419,9 @@ function SearchModal({ close }) {
 
 
 /* ---- standalone app only: sign-in, account, install ---- */
-const Logo = ({ s }) => html`<svg width=${s || 40} height=${s || 40} viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1f1f1f"/>
-  <rect x="11" y="11" width="19" height="19" rx="5" fill="#e3d07a"/><rect x="34" y="11" width="19" height="19" rx="5" fill="#dc4c3e"/>
-  <rect x="11" y="34" width="19" height="19" rx="5" fill="#9cc0ca"/><rect x="34" y="34" width="19" height="19" rx="5" fill="#f0bd4e"/>
-  <path d="M38.500 20.500l3.600 3.700 6.600-7.200" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const Logo = ({ s }) => html`<svg width=${s || 40} height=${s || 40} viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#dc4c3e"/>
+  <g fill="#fff"><rect x="11" y="11" width="19" height="19" rx="5" opacity=".6"/><rect x="11" y="34" width="19" height="19" rx="5" opacity=".6"/><rect x="34" y="34" width="19" height="19" rx="5" opacity=".6"/><rect x="34" y="11" width="19" height="19" rx="5"/></g>
+  <path d="M38.500 20.500l3.600 3.700 6.600-7.200" fill="none" stroke="#dc4c3e" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 function AuthScreen() {
   const a = GSD.status(), create = !!a.setupCode && a.open === true, again = create && a.owner === true;
   const [email, setEmail] = useState(a.email || ''), [pw, setPw] = useState(''), [pw2, setPw2] = useState(''), [busy, setBusy] = useState(false), [err, setErr] = useState('');
