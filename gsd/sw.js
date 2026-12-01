@@ -1,6 +1,6 @@
 /* GSD list service worker: keeps the app itself on the device so it opens instantly and without a connection.
    Tasks are not handled here: the app keeps them in its own local database and syncs them itself. */
-const VERSION = '9824fee4eb27', CACHE = 'gsd-list-' + VERSION;
+const VERSION = '7844f8219e84', CACHE = 'gsd-list-' + VERSION;
 const FILES = ["app.js", "config.js", "icons/apple-touch-icon.png", "icons/favicon.svg", "icons/icon-192.png", "icons/icon-32.png", "icons/icon-512.png", "icons/icon-96.png", "icons/maskable-192.png", "icons/maskable-512.png", "index.html", "lib/preact-htm.js", "lib/supabase.js", "manifest.webmanifest"];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));

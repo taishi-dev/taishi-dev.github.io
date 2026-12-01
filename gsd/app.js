@@ -800,7 +800,7 @@ const DEFAULT_CRITERIA = [
   '5. Health, and promises made to other people: important.',
   '6. Errands, shopping, ideas, someday notes, and the Claude queue: not important unless I say so.',
 ].join('\n');
-const DEFAULTS = { displayName: '', dateFormat: 'DMY', urgentDays: 1, criteria: DEFAULT_CRITERIA, layouts: { today: 'board' }, sorts: {}, showDone: {}, autoClassify: true };
+const DEFAULTS = { displayName: '', dateFormat: 'DMY', urgentDays: 1, matrixDays: 14, criteria: DEFAULT_CRITERIA, layouts: { today: 'board' }, sorts: {}, showDone: {}, autoClassify: true };
 const COLS = ['tasks', 'projects', 'sections', 'labels', 'filters'];
 const S = { phase: 'boot', slow: false, dead: false, db: null, v: 0, settings: { ...DEFAULTS }, hasSettings: false, review: null, caps: {}, auth: null, install: null };
 const base = {}, pend = {};
@@ -1067,7 +1067,35 @@ function ruleEis(t) {
   const imp = (t.priority || 4) <= 2;
   return { important: imp, urgent: 'auto', cat: 'other', reason: imp ? 'Flagged P' + t.priority : 'No rule matched yet', by: 'rules' };
 }
+/* ---- what belongs in the Matrix (his rules of Dec 1, 2026) ----
+   Only tasks with a date. Purchases always (urgent and important). Yearly reminders from 7 days before.
+   Everything else from settings.matrixDays (14) days before its date, or once its start date has come. */
+const BUY_RE = /\bbuy\b|\bpurchase|\bget (?:a )?new\b|\btickets?\b|購入|買[ういっえお]|チケット/i;
+const isPurchase = t => !!((t.eis && t.eis.cat === 'money') || BUY_RE.test(t.content || '') || KW[2][1].test(t.content || ''));
+function recurKind(t) {
+  if (!(t.due && t.due.recurring && t.due.string)) return null;
+  const sp = DateNL.spec(t.due.string, dateOpts()); if (!sp) return null;
+  return sp.kind === 'days' || sp.kind === 'weekdays' || sp.kind === 'weeks' ? 'habit' : sp.kind === 'years' || sp.kind === 'yearday' ? 'yearly' : 'other';
+}
+const daysAway = (t, today) => { const ds = [t.due && t.due.date, t.deadline].filter(Boolean); return ds.length ? Math.min(...ds.map(d => diffDays(d, today))) : null; };
+/** 'in' (shown), 'later' (dated, not close yet), 'nodate', or null (checked or a heading). */
+function matrixPlace(t, today) {
+  if (t.checked || isHeading(t)) return null;
+  const n = daysAway(t, today);
+  if (n == null) return 'nodate';
+  if (n <= 0 || isPurchase(t)) return 'in';
+  if (t.startBy && t.startBy <= today) return 'in';
+  const rk = recurKind(t), h = rk === 'yearly' ? 7 : (S.settings.matrixDays == null ? 14 : S.settings.matrixDays);
+  return n <= h ? 'in' : 'later';
+}
 function eisOf(t, today) {
+  const r = eisCore(t, today);
+  if (r.by === 'user') return r;
+  if (recurKind(t) === 'habit') return { ...r, q: 4, important: false, urgent: false, tier: 3, rule: 'habit' };
+  if (isPurchase(t)) return { ...r, q: 1, important: true, urgent: true, tier: r.tier === 0 ? 0 : 1, rule: 'buy', cat: r.cat === 'other' ? 'money' : r.cat };
+  return r;
+}
+function eisCore(t, today) {
   const e = t.eis || ruleEis(t), win = S.settings.urgentDays == null ? 1 : S.settings.urgentDays;
   const ds = [t.due && t.due.date, t.deadline].filter(Boolean);
   const n = ds.length ? Math.min(...ds.map(d => diffDays(d, today))) : null;
@@ -1088,7 +1116,7 @@ function eisCmp(a, b) {
   const pr = (a.t.priority || 4) - (b.t.priority || 4), wt = CATS[b.e.cat][1] - CATS[a.e.cat][1], dn = (a.e.n == null ? 99999 : a.e.n) - (b.e.n == null ? 99999 : b.e.n);
   return (a.e.tier <= 1 ? pr || wt || dn : dn || pr || wt) || byOrder(a.t, b.t);   // today and rule-urgent: flags first; later dates: soonest first
 }
-const inMatrix = t => !t.checked && !isHeading(t) && (isTop(t) || !!(t.due && t.due.date) || !!(t.eis && t.eis.urgent === 'yes'));
+const inMatrix = t => matrixPlace(t, todayYmd()) === 'in';
 function setQuadrant(id, q) {
   const t = S.tasks.get(id); if (!t) return;
   const e = t.eis || ruleEis(t), today = todayYmd();
@@ -2181,7 +2209,7 @@ function MatrixTask({ r, no }) {
         ${di ? html`<span class=${'m due ' + di.cls}><${Ic} n="cal" s=${12}/><span>${di.text}</span>${t.due.recurring ? html`<${Ic} n="repeat" s=${11}/>` : null}</span>` : null}
         ${cat ? html`<span class="tag">${cat}</span>` : null}
         ${e.mode === 'yes' && e.tier === 1 && e.cat !== 'money' && e.cat !== 'father' ? html`<span class="tag">Urgent by rule</span>` : null}
-        ${e.start ? html`<span class="tag">Start now</span>` : null}
+        ${e.start ? html`<span class="tag">Start now</span>` : null}${e.rule === 'buy' ? html`<span class="tag">Buy</span>` : null}
         ${e.by === 'user' ? html`<span class="tag lock" title="You placed this one. Claude will not move it."><${Ic} n="lock" s=${12}/></span>` : null}
         ${par ? html`<span class="m"><${Ic} n="sub" s=${12}/><span>${clip(par.content || '', 28)}</span></span>` : null}
         ${t.projectId && t.projectId !== 'inbox' ? html`<span class="m"><span>${projName(t.projectId)}</span></span>` : null}
@@ -2219,7 +2247,10 @@ function MatrixView({ sideOpen, toggle }) {
   const I = ix(), today = I.today, [hide, setHide] = useState(() => new Set(ls.get('mxhide', []))), [busy, setBusy] = useState(null), [focus, setFocus] = useState(0);
   const [mode, setMode0] = useState(() => (ls.get('mxmode', 'blocks') === 'list' ? 'list' : 'blocks')), blocks = mode === 'blocks';
   const setMode = m => { setMode0(m); ls.set('mxmode', m); setFocus(0); };
-  const base = I.active.filter(inMatrix), projIds = [...new Set(base.map(t => t.projectId || 'inbox'))];
+  const [all, setAll0] = useState(() => !!ls.get('mxall', false)), setAll = v => { setAll0(v); ls.set('mxall', v); };
+  const places = I.active.map(t => [t, matrixPlace(t, today)]).filter(p => p[1]);
+  const nLater = places.filter(p => p[1] === 'later').length, nNo = places.filter(p => p[1] === 'nodate').length, hd = S.settings.matrixDays == null ? 14 : S.settings.matrixDays;
+  const base = places.filter(p => all || p[1] === 'in').map(p => p[0]), projIds = [...new Set(base.map(t => t.projectId || 'inbox'))];
   const rows = base.filter(t => !hide.has(t.projectId || 'inbox')).map(t => ({ t, e: eisOf(t, today) })), Q = { 1: [], 2: [], 3: [], 4: [] };
   rows.forEach(r => Q[r.e.q].push(r)); [1, 2, 3, 4].forEach(k => Q[k].sort(eisCmp));
   const loose = rows.filter(r => !r.e.sorted).length, first = Q[1][0] || Q[2][0];
@@ -2240,6 +2271,8 @@ function MatrixView({ sideOpen, toggle }) {
           <button class=${cx(!blocks && 'on')} aria-pressed=${blocks ? 'false' : 'true'} onClick=${() => setMode('list')}><${Ic} n="list" s=${16}/><span>List</span></button></div>
         <div class="chips">${projIds.length > 1 ? html`<span class="lb">Showing</span>` : null}${projIds.length > 1 ? projIds.map(pid => html`<button key=${pid} class=${cx('chip', !hide.has(pid) && 'on')} aria-pressed=${!hide.has(pid) ? 'true' : 'false'} onClick=${() => flip(pid)}>${projName(pid)}</button>`) : null}</div>
       </div>
+      ${nLater + nNo ? html`<div class="mx-hidden">${all ? html`<span>Showing everything, also ${nLater} later than ${hd === 14 ? '2 weeks' : hd + ' days'} and ${nNo} without a date.</span><button onClick=${() => setAll(false)}>Hide them</button>`
+        : html`<span>${[nLater ? nLater + ' later than ' + (hd === 14 ? '2 weeks' : hd + ' days') : '', nNo ? nNo + ' without a date' : ''].filter(Boolean).join(' · ')} not shown.</span><button onClick=${() => setAll(true)}>Show them</button>`}</div>` : null}
       ${first ? html`<div class="first"><span class="lb">${Q[1][0] ? 'Do this first' : 'Nothing urgent. Next best'}</span>
         <span class="tt" onClick=${() => UI.openTask(first.t.id)}>${titleOf(first.t)}</span>
         ${Q[1].length > 1 ? html`<span class="then">Then: ${Q[1].slice(1, 3).map(r => clip(titleOf(r.t), 38)).join(' ‧ ')}</span>` : null}</div>` : null}
@@ -2276,6 +2309,8 @@ function TaskDetail({ id, close }) {
   const keys = ev => { if (ev.isComposing || ev.keyCode === 229) return; if (ev.key === 'Escape') { ev.stopPropagation(); setEdit(null); } else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey || ev.target === tRef.current)) { ev.preventDefault(); save(); } };
   const post = () => { if (cm.trim()) { A.addComment(id, cm); setCm(''); } };
   const why = e.by === 'user' ? 'You placed it here, so Claude leaves it alone.'
+    : e.rule === 'buy' ? 'Something to buy or book: always urgent and important by your rules.'
+    : e.rule === 'habit' ? 'A repeating habit: it sits in "Do it later" by your rules.'
     : (e.reason ? e.reason.replace(/\.$/, '') + '. ' : '') + (e.tier === 0 ? 'Urgent: due today or overdue.' : e.tier === 1 ? 'Urgent by your rules, whatever the date.' : e.tier === 2 && e.start ? 'Urgent: time to start, so the deadline does not surprise you (start date ' + fmtDay(e.start, st, true) + ').' : e.tier === 2 ? (win === 1 ? 'Urgent: due tomorrow.' : 'Urgent: due within ' + win + ' days.') : e.mode === 'no' ? 'Marked not time-critical.' : e.n != null ? 'Not urgent yet: due in ' + e.n + ' days.' : 'Not urgent: no date.');
   const [going, go2] = [false, () => A.toggleTask(id)];
   const stat = statusOf(t), tl = head ? [] : timelineOf(t), stale = head ? 0 : storyStale(t);
@@ -2529,6 +2564,8 @@ function SettingsModal({ section, close }) {
         <option value="DMY" selected=${st.dateFormat !== 'MDY'}>10 Nov</option><option value="MDY" selected=${st.dateFormat === 'MDY'}>Nov 10</option></select></div>
       <div class="line"><label for="set-ud">A task counts as urgent when it is due within</label><select id="set-ud" class="fld" onChange=${e => setSettings({ urgentDays: +e.target.value })}>
         ${[[0, 'today only'], [1, 'today and tomorrow'], [3, '3 days'], [7, '7 days'], [14, '14 days']].map(([n, l]) => html`<option value=${n} selected=${(st.urgentDays == null ? 1 : st.urgentDays) === n}>${l}</option>`)}</select></div>
+      <div class="line"><label for="set-md">The Matrix shows dated tasks from this long before their date</label><select id="set-md" class="fld" onChange=${e => setSettings({ matrixDays: +e.target.value })}>
+        ${[[7, '7 days'], [14, '14 days'], [30, '30 days'], [3650, 'always']].map(([n, l]) => html`<option value=${n} selected=${(st.matrixDays == null ? 14 : st.matrixDays) === n}>${l}</option>`)}</select></div>
       ${GSD ? null : html`<div class="line"><label for="set-ac">Let Claude sort each task you add or rename</label><input id="set-ac" type="checkbox" checked=${st.autoClassify !== false} onChange=${e => setSettings({ autoClassify: e.target.checked })}/></div>`}
 
       <h3 id="set-rules">Matrix rules</h3>
@@ -2660,6 +2697,7 @@ function App() {
   </div>`;
 }
 
+window.__yk_place = matrixPlace;
 window.__yk = { S, A, DateNL, go, eisOf, parseQuick, GSD, Vault, noteOf, vaultFiles, statusOf, timelineOf, outlineOf };
 takeTaskHash();
 if (GSD) {
