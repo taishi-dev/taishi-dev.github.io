@@ -394,6 +394,9 @@ const ICONS = {
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   expand: '<path d="M14 5h5v5M19 5l-6 6M10 19H5v-5M5 19l6-6"/>',
   shrink: '<path d="M19 10h-5V5M14 10l5-5M5 14h5v5M10 14l-5 5"/>',
+  notneeded: '<circle cx="12" cy="12" r="7.500"/><path d="m9.300 9.300 5.400 5.400M14.700 9.300l-5.400 5.400"/>',
+  cross: '<path d="m7 7 10 10M17 7 7 17" stroke-width="2.400"/>',
+  undo: '<path d="M8 8.500h6.500a4.500 4.500 0 0 1 0 9H8"/><path d="m11 5.500-3 3 3 3"/>',
 };
 function Ic({ n, s = 24, style }) {
   return html`<svg width=${s} height=${s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style=${style} dangerouslySetInnerHTML=${{ __html: ICONS[n] || '' }}></svg>`;
@@ -816,7 +819,7 @@ function useStore() {
   useEffect(() => { const f = () => set(x => x + 1); subs.add(f); if (S.v !== seen) f(); return () => subs.delete(f); }, []);
   return S;
 }
-const UI = { toast() {}, confirm() {} };              // filled in by the app shell
+const UI = { toast() {}, confirm() {}, notNeeded() {} };   // filled in by the app shell
 
 function rebuild(col) {
   const m = new Map(base[col]);
@@ -945,9 +948,9 @@ const A = {
     put('tasks', id, { content: '', description: '', priority: 4, labels: [], due: null, deadline: null, duration: null, checked: false, completedAt: null, comments: [], todoistId: null, eis: null, status: null, story: null, log: { [logKey()]: { at: now, by: 'you', text: 'Added' } }, createdAt: now, updatedAt: now, ...f, projectId: pid, sectionId: sid, parentId: par, order });
     return id;
   },
-  /** Every edit goes through here, so the task's history (log) is written in the same step. */
-  updateTask(id, f) {
-    const t = S.tasks.get(id), notes = t ? changeNotes(t, f) : [], now = nowIso();
+  /** Every edit goes through here, so the task's history (log) is written in the same step. `note` replaces the automatic wording. */
+  updateTask(id, f, note) {
+    const t = S.tasks.get(id), notes = t ? (note ? [note] : changeNotes(t, f)) : [], now = nowIso();
     if (!notes.length) return patch('tasks', id, { ...f, updatedAt: now });
     const log = { ...(t.log || {}) }; notes.forEach(n => { log[logKey()] = { at: now, by: 'you', text: n }; });
     return patch('tasks', id, { ...f, log, updatedAt: now });
@@ -958,23 +961,51 @@ const A = {
     all.forEach(x => del('tasks', x.id)); noteGone(linked, true);
     UI.toast(all.length > 1 ? all.length + ' tasks deleted' : 'Task deleted', () => { all.forEach(x => put('tasks', x.id, x)); noteGone(linked, false); });
   },
+  /** The checkbox: reopens a closed task, moves a repeating task to its next date, closes any other task as done. */
   toggleTask(id) {
     const t = S.tasks.get(id); if (!t) return;
-    const now = nowIso(), today = todayYmd();
-    if (t.checked) { A.updateTask(id, { checked: false, completedAt: null }); return; }
-    if (t.due && t.due.recurring && t.due.string) {
-      const sp = DateNL.spec(t.due.string, dateOpts()), nx = sp ? DateNL.next(sp, t.due.date, today) : null;
-      if (nx) {
-        const prev = t.due;
-        A.updateTask(id, { due: { ...t.due, date: nx }, lastCompletedAt: now });
-        UI.toast('Completed. Next: ' + dueInfo({ date: nx }, S.settings).text, () => A.updateTask(id, { due: prev }));
+    if (t.checked) { A.reopenTask(id); return; }
+    if (!A.nextRound(id, 'done')) A.closeTask(id, 'done');
+  },
+  /** A repeating task moves to its next date instead of closing. how: 'done', or 'skip' when it is not needed this time.
+      Returns false when the task does not repeat (or has no next date), so the caller closes it. */
+  nextRound(id, how, why) {
+    const t = S.tasks.get(id); if (!t || t.checked || !(t.due && t.due.recurring && t.due.string)) return false;
+    const sp = DateNL.spec(t.due.string, dateOpts()), nx = sp ? DateNL.next(sp, t.due.date, todayYmd()) : null;
+    if (!nx) return false;
+    const prev = t.due, next = dueInfo({ date: nx }, S.settings).text;
+    if (how === 'skip') A.updateTask(id, { due: { ...t.due, date: nx } }, 'Not needed this time' + (why ? ': ' + noDot(why) : '') + '. Next: ' + fmtDay(nx, S.settings, true));
+    else A.updateTask(id, { due: { ...t.due, date: nx }, lastCompletedAt: nowIso() });
+    UI.toast((how === 'skip' ? 'Skipped this time. Next: ' : 'Completed. Next: ') + next, () => A.updateTask(id, { due: prev }));
+    return true;
+  },
+  /** A task leaves the list with an outcome: as = 'done' or 'notneeded', why = one optional line. Its open sub-tasks close
+      the same way. On a task that is already closed this changes the outcome, also for the sub-tasks closed with it. */
+  closeTask(id, as, why) {
+    const t = S.tasks.get(id); if (!t) return;
+    as = as === 'notneeded' ? 'notneeded' : 'done'; why = String(why || '').trim() || null;
+    if (t.checked) {
+      if (t.closedAs === as) {                      // same outcome: only the line changes
+        const old = t.closedWhy || null; if (why === (closedWhy(t) || null)) return;
+        A.updateTask(id, { closedWhy: why });
+        UI.toast(as === 'notneeded' ? 'Reason saved' : 'Saved', () => A.updateTask(id, { closedWhy: old }));
         return;
       }
+      const same = [t, ...descendants(id).filter(k => k.checked && k.completedAt === t.completedAt)];
+      const before = same.map(k => ({ id: k.id, closedAs: closedAs(k), closedWhy: k.closedWhy || null, closedBy: k.closedBy || 'you' }));
+      same.forEach(k => A.updateTask(k.id, { closedAs: as, closedWhy: why, closedBy: 'you' }));
+      UI.toast(as === 'notneeded' ? 'Changed to not needed' : 'Changed to done', () => before.forEach(b => A.updateTask(b.id, { closedAs: b.closedAs, closedWhy: b.closedWhy, closedBy: b.closedBy })));
+      return;
     }
-    const open = descendants(id).filter(k => !k.checked);
-    A.updateTask(id, { checked: true, completedAt: now });
-    open.forEach(k => A.updateTask(k.id, { checked: true, completedAt: now }));
-    UI.toast((1 + open.length) + (open.length ? ' tasks completed' : ' task completed'), () => { A.updateTask(id, { checked: false, completedAt: null }); open.forEach(k => A.updateTask(k.id, { checked: false, completedAt: null })); });
+    const all = [t, ...descendants(id).filter(k => !k.checked)], n = all.length;
+    const f = { checked: true, completedAt: nowIso(), closedAs: as, closedWhy: why, closedBy: 'you' };
+    all.forEach(k => A.updateTask(k.id, f));
+    UI.toast(as === 'notneeded' ? (n > 1 ? n + ' tasks closed as not needed' : 'Closed as not needed') : n + (n > 1 ? ' tasks completed' : ' task completed'),
+      () => all.forEach(k => A.reopenTask(k.id)), 'Undo', as === 'done' ? { label: 'Not needed', fn: () => UI.notNeeded(id) } : null);
+  },
+  reopenTask(id) {
+    const t = S.tasks.get(id);
+    if (t && t.checked) A.updateTask(id, { checked: false, completedAt: null, closedAs: null, closedWhy: null, closedBy: null });
   },
   /** Move a task (and its subtasks) to a project, section or parent, optionally before another task. */
   moveTask(id, to) {
@@ -994,7 +1025,7 @@ const A = {
   },
   duplicateTask(id) {
     const t = S.tasks.get(id); if (!t) return;
-    const { id: _i, comments, todoistId, createdAt, updatedAt, completedAt, checked, order, log, story, note, ...rest } = t;
+    const { id: _i, comments, todoistId, createdAt, updatedAt, completedAt, checked, closedAs: _a, closedWhy: _w, closedBy: _b, order, log, story, note, ...rest } = t;
     return A.addTask({ ...rest, order: (t.order || 0) + 0.5 });
   },
   addComment(taskId, content) {
@@ -1265,9 +1296,17 @@ const mcpError = e => {
    Every task carries a log (what changed, when), an optional story (a short "what happened and why", written by
    Claude in the nightly review) and a status. The same data becomes one Markdown note per task in the vault,
    plus index notes, so a person or a Claude session can read where things stand without opening the app. */
-const STATUS = { todo: 'Not started', doing: 'Ongoing', waiting: 'Waiting', done: 'Done' };
+const STATUS = { todo: 'Not started', doing: 'Ongoing', waiting: 'Waiting', done: 'Done', notneeded: 'Not needed' };
+/* How a task leaves the list. A closed task (checked) says why it is gone: closedAs is 'done' or 'notneeded', closedWhy is
+   one optional line (the reason, or what came of it), closedBy is 'you' or 'claude'. A task closed before these fields
+   existed has none of them and reads as done. Nothing is closed without an outcome, and closing is not erasing. */
+const CLOSE_REASONS = ['Plan changed', 'Solved itself', 'Someone else did it', 'Too late', 'Duplicate'];
+const closedAs = t => (!t || !t.checked ? null : t.closedAs === 'notneeded' ? 'notneeded' : 'done');
+const closedWhy = t => (t && t.checked ? String(t.closedWhy || '').trim() : '');
+const noDot = s => String(s || '').replace(/[.\s]+$/, '');
+const closeNote = (as, why) => (as === 'notneeded' ? 'Not needed' : 'Completed') + (why ? ': ' + why : '');
 function statusOf(t) {
-  if (t.checked) return 'done';
+  if (t.checked) return closedAs(t);
   if (t.status === 'todo' || t.status === 'doing' || t.status === 'waiting') return t.status;
   const sec = t.sectionId && S.sections.get(t.sectionId), sn = sec ? String(sec.name).toLowerCase() : '';
   if (/wait|block|待ち|保留/.test(sn)) return 'waiting';
@@ -1285,7 +1324,12 @@ const plainText = s => String(s || '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
 function changeNotes(t, f) {
   const out = [], st = S.settings, day = d => fmtDay(d, st, true);
   if ('content' in f && f.content !== t.content) out.push('Renamed. Before: "' + clip(plainText(titleOf(t)), 70) + '"');
-  if ('checked' in f && !!f.checked !== !!t.checked) out.push(f.checked ? 'Completed' : 'Reopened');
+  if ('checked' in f && !!f.checked !== !!t.checked) out.push(f.checked ? closeNote(f.closedAs, f.closedWhy) : 'Reopened');
+  else if (t.checked && ('closedAs' in f || 'closedWhy' in f)) {
+    const was = closedAs(t), now = 'closedAs' in f ? (f.closedAs === 'notneeded' ? 'notneeded' : 'done') : was, w = 'closedWhy' in f ? String(f.closedWhy || '').trim() : closedWhy(t);
+    if (now !== was) out.push('Changed to ' + (now === 'notneeded' ? 'not needed' : 'done') + (w ? ': ' + w : ''));
+    else if (w !== closedWhy(t)) out.push(w ? (now === 'notneeded' ? 'Reason: ' : 'Result: ') + w : now === 'notneeded' ? 'Reason removed' : 'Result removed');
+  }
   if ('due' in f) {
     const a = (t.due && t.due.date) || null, b = (f.due && f.due.date) || null, ar = (t.due && t.due.recurring && t.due.string) || '', br = (f.due && f.due.recurring && f.due.string) || '';
     if (a !== b) out.push(f.lastCompletedAt ? 'Completed this round. Next: ' + day(b) : !a ? 'Date set to ' + day(b) : !b ? 'Date removed (was ' + day(a) + ')' : 'Date moved from ' + day(a) + ' to ' + day(b));
@@ -1307,7 +1351,10 @@ function timelineOf(t) {
   for (const [k, e] of log) ev.push({ k, at: e.at, by: e.by || 'you', text: e.text, link: e.link || null });
   for (const c of t.comments || []) ev.push({ at: c.postedAt || t.createdAt || '', by: 'note', text: c.content || '', note: true, link: c.attachment && c.attachment.url ? c.attachment.url : null });
   if (t.eis && t.eis.by === 'claude' && t.eis.at) ev.push({ at: t.eis.at, by: 'claude', text: 'Sorted into the matrix' + (t.eis.reason ? ': ' + t.eis.reason : '') });
-  if (t.checked && t.completedAt && !log.some(([, e]) => e.text === 'Completed' && Math.abs(Date.parse(e.at) - Date.parse(t.completedAt)) < 120000)) ev.push({ at: t.completedAt, by: 'app', text: 'Completed' });
+  // The closing entry. The app writes one into the log itself; a task closed elsewhere gets it from its outcome fields.
+  const said = closedAs(t) === 'notneeded' ? /^(Not needed|Changed to not needed)/ : /^(Completed|Done\b|Changed to done)/;
+  if (t.checked && t.completedAt && !log.some(([, e]) => said.test(e.text) && Math.abs(Date.parse(e.at) - Date.parse(t.completedAt)) < 120000))
+    ev.push({ at: t.completedAt, by: t.closedBy === 'claude' ? 'claude' : t.closedBy === 'you' ? 'you' : 'app', text: closeNote(closedAs(t), closedWhy(t)) });
   return ev.sort((a, b) => ((Date.parse(a.at) || 0) - (Date.parse(b.at) || 0)) || String(a.k || '').localeCompare(String(b.k || '')));
 }
 const WHO = { you: 'You', claude: 'Claude', app: '', note: 'Note', todoist: 'Todoist' };
@@ -1318,7 +1365,9 @@ function outlineOf(t) {
   if (first && first.at) out.push((t.todoistId ? 'Added in Todoist on ' : 'Added on ') + d(first.at) + '.');
   if (moves.length) out.push('The date was moved ' + (moves.length === 1 ? 'once' : moves.length + ' times') + '. Last change: ' + moves[moves.length - 1].text.replace(/^Date moved /, '') + '.');
   if (notes.length) out.push(notes.length + (notes.length === 1 ? ' note' : ' notes') + '. Latest (' + d(notes[notes.length - 1].at) + '): ' + clip(plainText(notes[notes.length - 1].text), 160));
-  out.push(s === 'done' ? 'Completed' + (t.completedAt ? ' on ' + d(t.completedAt) : '') + '.' : s === 'waiting' ? 'Waiting on someone or something.' : s === 'doing' ? 'Ongoing.' : 'Not started yet.');
+  const cw = noDot(closedWhy(t)), when = t.completedAt ? ' on ' + d(t.completedAt) : '', who = t.closedBy === 'claude' ? ' by Claude' : '';
+  out.push(s === 'done' ? 'Completed' + when + who + (cw ? ': ' + cw : '') + '.' : s === 'notneeded' ? 'Closed as not needed' + when + who + (cw ? ': ' + cw : '') + '.'
+    : s === 'waiting' ? 'Waiting on someone or something.' : s === 'doing' ? 'Ongoing.' : 'Not started yet.');
   return out;
 }
 const storyStale = t => !!(t.story && t.story.at) && timelineOf(t).filter(e => (Date.parse(e.at) || 0) > Date.parse(t.story.at) + 1000 && e.by !== 'claude').length;
@@ -1338,9 +1387,13 @@ function noteOf(t) {
     'gsd_id: ' + yq(t.id), 'status: ' + yq(STATUS[s]), 'block: ' + yq(BLOCK[e.q][0]), 'project: ' + yq(projName(t.projectId))];
   if (t.due && t.due.date) L.push('due: ' + t.due.date);
   if (t.deadline) L.push('deadline: ' + t.deadline);
-  if (t.checked && t.completedAt) L.push('completed: ' + ymd(new Date(t.completedAt)));
+  const cw = noDot(closedWhy(t));
+  if (t.checked && t.completedAt) L.push('closed: ' + ymd(new Date(t.completedAt)));
+  if (t.checked && t.closedAs) L.push('closed_as: ' + closedAs(t));
+  if (cw) L.push('closed_why: ' + yq(cw));
+  if (t.checked && t.closedBy) L.push('closed_by: ' + (t.closedBy === 'claude' ? 'claude' : 'you'));
   L.push('priority: P' + (t.priority || 4), '---', '', '# ' + title, '');
-  L.push('**Status:** ' + STATUS[s] + (t.checked ? '' : '. **Block:** ' + BLOCK[e.q][0] + ' (' + BLOCK[e.q][1] + ')') + (di && !t.checked ? '. **Due:** ' + di.text + (t.due.recurring ? ' (' + t.due.string + ')' : '') : '') + '. **Project:** ' + projName(t.projectId) + '.');
+  L.push('**Status:** ' + STATUS[s] + (cw ? '. **' + (s === 'notneeded' ? 'Why' : 'Result') + ':** ' + cw : '') + (t.checked ? '' : '. **Block:** ' + BLOCK[e.q][0] + ' (' + BLOCK[e.q][1] + ')') + (di && !t.checked ? '. **Due:** ' + di.text + (t.due.recurring ? ' (' + t.due.string + ')' : '') : '') + '. **Project:** ' + projName(t.projectId) + '.');
   if (link) L.push('', '[Open this task in GSD list](' + link + ')');
   L.push('', '## What happened and why', '');
   if (t.story && t.story.text) { L.push(String(t.story.text).trim()); const n = storyStale(t); L.push('', '*Summary written ' + stampOf(t.story.at) + (n ? '. ' + n + (n === 1 ? ' newer entry is' : ' newer entries are') + ' in the full history below' : '') + '.*'); }
@@ -1354,10 +1407,11 @@ function noteOf(t) {
     lines.slice(1).forEach(l => L.push('>   ' + l));
   });
   const rel = []; if (par) rel.push(mdLink(plainText(titleOf(par)) || 'Parent task', noteName(par))); kids.forEach(k => rel.push(mdLink(plainText(titleOf(k)) || 'Task', noteName(k))));
-  L.push('', 'Related: ' + (rel.length ? rel.join(', ') : 'none'), 'Up: ' + (t.checked ? '[Finished tasks](DONE.md)' : '[Open tasks](INDEX.md)'), '');
+  L.push('', 'Related: ' + (rel.length ? rel.join(', ') : 'none'), 'Up: ' + (t.checked ? '[Closed tasks](DONE.md)' : '[Open tasks](INDEX.md)'), '');
   return L.join('\n');
 }
-/** Every file the vault folder should hold: { 'INDEX.md': text, 'Tasks/INDEX.md': text, 'Tasks/DONE.md': text, 'Tasks/<name>.md': text }. */
+/** Every file the vault folder should hold: { 'INDEX.md': text, 'Tasks/INDEX.md': text, 'Tasks/DONE.md': text, 'Tasks/<name>.md': text }.
+    DONE.md lists every closed task under "Done" or "Not needed" (the file keeps its name, so old links still work). */
 function vaultFiles() {
   const today = todayYmd(), st = S.settings, tasks = [...S.tasks.values()].filter(t => !isHeading(t)), open = tasks.filter(t => !t.checked), done = tasks.filter(t => t.checked);
   const files = {}, n = { doing: 0, waiting: 0, todo: 0 };
@@ -1370,18 +1424,24 @@ function vaultFiles() {
   const I = ['---', 'title: "Open tasks"', 'date: ' + today, 'tags: [gsd-list]', '---', '', '# Open tasks', '', open.length + ' open: ' + n.doing + ' ongoing, ' + n.waiting + ' waiting, ' + n.todo + ' not started. Written ' + stampOf(nowIso()) + '.', ''];
   [1, 2, 3, 4].forEach(k => { I.push('## ' + BLOCK[k][0] + ' (' + BLOCK[k][1] + ', ' + Q[k].length + ')', ''); Q[k].forEach((r, i) => I.push((i + 1) + '. ' + line(r.t, r.e))); if (!Q[k].length) I.push('Nothing here.'); I.push(''); });
   if (rest.length) { I.push('## Sub-tasks without a date (' + rest.length + ')', ''); rest.forEach(t => I.push('- ' + line(t, null))); I.push(''); }
-  I.push('Related: [Finished tasks](DONE.md)', 'Up: [GSD list](../INDEX.md)', '');
+  I.push('Related: [Closed tasks](DONE.md)', 'Up: [GSD list](../INDEX.md)', '');
   files['Tasks/INDEX.md'] = I.join('\n');
-  const D = ['---', 'title: "Finished tasks"', 'date: ' + today, 'tags: [gsd-list]', '---', '', '# Finished tasks', '', done.length + ' finished, newest first.', ''];
-  done.sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || ''))).forEach(t => D.push('- ' + mdLink(plainText(titleOf(t)) || 'Task', noteName(t)) + ': done' + (t.completedAt ? ' ' + fmtDay(ymd(new Date(t.completedAt)), st, true) : '')));
+  done.sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
+  const fin = done.filter(t => closedAs(t) === 'done'), nn = done.filter(t => closedAs(t) === 'notneeded');
+  const cline = t => { const cw = noDot(closedWhy(t)); return '- ' + mdLink(plainText(titleOf(t)) || 'Task', noteName(t)) + ': ' + (closedAs(t) === 'notneeded' ? 'not needed' : 'done') + (t.completedAt ? ' ' + fmtDay(ymd(new Date(t.completedAt)), st, true) : '') + (t.closedBy === 'claude' ? ', closed by Claude' : '') + (cw ? '. ' + (closedAs(t) === 'notneeded' ? 'Why: ' : 'Result: ') + cw : ''); };
+  const D = ['---', 'title: "Closed tasks"', 'date: ' + today, 'tags: [gsd-list]', '---', '', '# Closed tasks', '',
+    done.length + ' closed: ' + fin.length + ' done, ' + nn.length + ' not needed. Newest first. A closed task stays here, so it is always clear why it left the list.', '',
+    '## Done (' + fin.length + ')', ''];
+  fin.forEach(t => D.push(cline(t))); if (!fin.length) D.push('Nothing here.');
+  D.push('', '## Not needed (' + nn.length + ')', ''); nn.forEach(t => D.push(cline(t))); if (!nn.length) D.push('Nothing here.');
   D.push('', 'Related: [Open tasks](INDEX.md)', 'Up: [GSD list](../INDEX.md)', '');
   files['Tasks/DONE.md'] = D.join('\n');
   files['INDEX.md'] = ['---', 'title: "GSD list"', 'date: ' + today, 'tags: [gsd-list]', '---', '', '# GSD list', '',
     'Notes written by the GSD list app: one note per task with its status, a short story of what happened and why, and the full history behind a fold.',
     'The app rewrites these files. To add your own thoughts, write a note on the task in the app, or a separate note that links here.', '',
     '- [Open tasks](Tasks/INDEX.md): what is on the list now, by matrix block, the most urgent first (' + open.length + ')',
-    '- [Finished tasks](Tasks/DONE.md): everything completed, newest first (' + done.length + ')', '',
-    'Status words: not started, ongoing, waiting, done. Each task note links back to the task in the app.', ''].join('\n');
+    '- [Closed tasks](Tasks/DONE.md): everything that left the list, as done or as not needed, newest first (' + done.length + ')', '',
+    'Status words: not started, ongoing, waiting, done, not needed. Each task note links back to the task in the app.', ''].join('\n');
   return files;
 }
 
@@ -1489,9 +1549,12 @@ const ProjIcon = ({ p, s = 18 }) => (!p || p.isInbox || p.id === 'inbox' ? html`
 function useFocus() { const r = useRef(null); useEffect(() => { if (r.current && !isPhone()) r.current.focus(); }, []); return r; }
 
 function Chk({ t, onClick }) {
-  return html`<button class=${cx('chk', 'p' + (t.priority || 4), t.checked && 'on')} role="checkbox" aria-checked=${t.checked ? 'true' : 'false'}
-    aria-label=${(t.checked ? 'Mark as not done: ' : 'Complete: ') + clip(t.content || '', 60)} onClick=${e => { e.stopPropagation(); onClick(e); }}><${Ic} n="check" s=${12}/></button>`;
+  const nn = closedAs(t) === 'notneeded';
+  return html`<button class=${cx('chk', 'p' + (t.priority || 4), t.checked && 'on', nn && 'nn')} role="checkbox" aria-checked=${t.checked ? 'true' : 'false'}
+    aria-label=${(nn ? 'Not needed. Reopen: ' : t.checked ? 'Mark as not done: ' : 'Complete: ') + clip(t.content || '', 60)} onClick=${e => { e.stopPropagation(); onClick(e); }}><${Ic} n=${nn ? 'cross' : 'check'} s=${12}/></button>`;
 }
+/** One line under a closed task's name: why it was not needed, or what came of it. */
+const WhyLine = ({ t }) => (closedWhy(t) ? html`<div class="t-desc t-why">${(closedAs(t) === 'notneeded' ? 'Why: ' : 'Result: ') + closedWhy(t)}</div>` : null);
 function useComplete(t) {
   const [going, setGoing] = useState(false);
   const go = () => {
@@ -1506,7 +1569,7 @@ function Meta({ t, showProj, showQ, noDate }) {
   const di = !t.checked ? dueInfo(t.due, st) : null;
   if (di && !noDate) out.push(html`<span class=${'m due ' + di.cls}><${Ic} n="cal" s=${12}/><span>${di.text}</span>${t.due.recurring ? html`<${Ic} n="repeat" s=${11}/>` : null}</span>`);
   else if (di && (t.due.time || t.due.recurring)) out.push(html`<span class=${'m due ' + (di.cls === 'over' ? 'over' : 'later')}>${t.due.time ? html`<${Ic} n="clock" s=${12}/><span>${t.due.time}</span>` : null}${t.due.recurring ? html`<${Ic} n="repeat" s=${11}/>` : null}</span>`);
-  if (t.checked && t.completedAt) out.push(html`<span class="m"><${Ic} n="done" s=${12}/><span>${fmtStamp(t.completedAt)}</span></span>`);
+  if (t.checked) { const nn = closedAs(t) === 'notneeded'; out.push(html`<span class=${cx('m out', nn && 'nn')}><${Ic} n=${nn ? 'notneeded' : 'done'} s=${12}/><span>${[nn ? 'Not needed' : 'Done', t.completedAt ? fmtStamp(t.completedAt) : '', t.closedBy === 'claude' ? 'by Claude' : ''].filter(Boolean).join(' · ')}</span></span>`); }
   if (t.deadline && !t.checked) { const n = diffDays(t.deadline, today); out.push(html`<span class=${cx('m dl', n < 0 ? 'over' : n <= 3 && 'near')} title="Deadline"><${Ic} n="target" s=${12}/><span>${fmtDay(t.deadline, st)}</span></span>`); }
   if (kids.length) out.push(html`<span class="m"><${Ic} n="sub" s=${12}/><span>${kids.filter(k => k.checked).length}/${kids.length}</span></span>`);
   if (t.comments && t.comments.length) out.push(html`<span class="m"><${Ic} n="comment" s=${12}/><span>${t.comments.length}</span></span>`);
@@ -1531,6 +1594,24 @@ function quickDates() {
   ];
 }
 
+/** Deleting is for a task added by mistake. A task that is done or not needed is closed instead, so it stays under Closed. */
+function askDelete(t) {
+  if (isHeading(t)) { A.deleteTask(t.id); return; }
+  const n = descendants(t.id).length;
+  UI.confirm({ title: 'Delete this task?', ok: 'Delete', onOk: () => A.deleteTask(t.id), alt: t.checked ? null : { label: 'Not needed…', fn: () => UI.notNeeded(t.id) },
+    text: 'Deleting is for a task added by mistake. It disappears' + (n ? ' with its ' + n + (n === 1 ? ' sub-task' : ' sub-tasks') : '') + ', and nothing records why. If it is done or not needed, close it that way: it stays under Closed.' });
+}
+/** Menu rows that close a task (done, or not needed with a reason) or reopen it. */
+function closeItems(t, close) {
+  const as = closedAs(t);
+  if (t.checked) return html`
+    <${MI} icon="done" label="Done" on=${as === 'done'} close=${close} onClick=${() => as !== 'done' && A.closeTask(t.id, 'done')}/>
+    <${MI} icon="notneeded" label=${as === 'notneeded' ? 'Not needed: change the reason…' : 'Not needed…'} on=${as === 'notneeded'} close=${close} onClick=${() => UI.notNeeded(t.id)}/>
+    <${MI} icon="undo" label="Reopen" close=${close} onClick=${() => A.reopenTask(t.id)}/>`;
+  return html`
+    <${MI} icon="done" label="Done" close=${close} onClick=${() => A.toggleTask(t.id)}/>
+    <${MI} icon="notneeded" label="Not needed…" close=${close} onClick=${() => UI.notNeeded(t.id)}/>`;
+}
 function TaskMenu({ t, close, rect }) {
   const today = todayYmd(), e = eisOf(t, today), locked = t.eis && t.eis.by === 'user';
   const due = d => { A.updateTask(t.id, { due: keepDue(t, d) }); close(); };
@@ -1551,11 +1632,19 @@ function TaskMenu({ t, close, rect }) {
     <div class="msep"></div>
     <${MI} icon="move" label="Move to…" close=${close} onClick=${() => UI.pop(rect, c => html`<${ProjectPicker} value=${t} close=${c} onPick=${w => A.moveTask(t.id, w)}/>`, { align: 'right' })}/>
     <${MI} icon="copy" label="Duplicate" close=${close} onClick=${() => A.duplicateTask(t.id)}/>
+    ${isHeading(t) ? null : html`<div class="msep"></div><div class="mlab">${t.checked ? 'Closed as' : 'Close it as'}</div>${closeItems(t, close)}`}
     <div class="msep"></div>
-    <${MI} icon="trash" label="Delete" danger close=${close} onClick=${() => A.deleteTask(t.id)}/>
+    <${MI} icon="trash" label="Delete" danger close=${close} onClick=${() => askDelete(t)}/>
   </div>`;
 }
 const openTaskMenu = (anchor, t) => UI.pop(anchor, (close, rect) => html`<${TaskMenu} t=${S.tasks.get(t.id) || t} close=${close} rect=${rect}/>`, { align: 'right', width: 256 });
+/** Right-click on a computer, long press on a phone: the task's menu (date, priority, close it as done or as not needed). */
+const taskCtx = t => e => {
+  if (e.target.closest('a, input, textarea')) return;
+  e.preventDefault(); e.stopPropagation();
+  const at = e.clientX > 0 || e.clientY > 0 ? { left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY } : e.currentTarget;   // the menu key gives no pointer position
+  UI.pop(at, (close, rect) => html`<${TaskMenu} t=${S.tasks.get(t.id) || t} close=${close} rect=${rect}/>`, { width: 256 });
+};
 
 function ProjectPicker({ value, onPick, close }) {
   const [q, setQ] = useState(''), ref = useFocus(), rows = [];
@@ -1606,13 +1695,14 @@ function TaskItem({ t, depth = 0, showProj, showQ, noDate, nest, sortable, showD
       if (d && d.id !== t.id && !descendants(d.id).some(x => x.id === t.id)) A.moveTask(d.id, { projectId: t.projectId || 'inbox', sectionId: t.sectionId || null, parentId: t.parentId || null, beforeId: t.id });
     },
   } : {};
-  return html`<div class=${cx('task', sub, going && 'going', t.checked && 'done', head && 'head', dropOn && 'dropline')} ...${dnd} onClick=${e => { onLinkClick(e); if (!e.defaultPrevented) UI.openTask(t.id); }}>
+  return html`<div class=${cx('task', sub, going && 'going', t.checked && 'done', head && 'head', dropOn && 'dropline')} ...${dnd} onContextMenu=${taskCtx(t)} onClick=${e => { onLinkClick(e); if (!e.defaultPrevented) UI.openTask(t.id); }}>
       ${sortable ? html`<span class="grip only-d" title="Drag to move"><${Ic} n="grip" s=${18}/></span>` : null}
       ${nest && kidsAll.length ? html`<button class=${cx('kid only-d', shut && 'shut')} aria-label=${shut ? 'Show sub-tasks' : 'Hide sub-tasks'} onClick=${e => { e.stopPropagation(); toggleShut(t.id); }}><${Ic} n="down" s=${16}/></button>` : null}
       ${head ? null : html`<${Chk} t=${t} onClick=${go}/>`}
       <div class="t-body">
         <div class="t-content">${mdInline(titleOf(t))}</div>
         ${t.description && !t.checked ? html`<div class="t-desc">${mdInline(firstLine(t.description))}</div>` : null}
+        <${WhyLine} t=${t}/>
         <${Meta} t=${t} showProj=${showProj} showQ=${showQ} noDate=${noDate}/>
       </div>
       <div class="t-acts only-d" onClick=${stop}>
@@ -1631,11 +1721,12 @@ function TaskCard({ t, showProj, noDate, showQ }) {
     onDragStart: e => { DRAG = { id: t.id }; e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', t.id); } catch (_) { /* ignore */ } e.currentTarget.classList.add('dragging'); },
     onDragEnd: e => { DRAG = null; e.currentTarget.classList.remove('dragging'); },
   };
-  return html`<div class=${cx('card', going && 'going', t.checked && 'done')} ...${dnd} onClick=${e => { onLinkClick(e); if (!e.defaultPrevented) UI.openTask(t.id); }}>
+  return html`<div class=${cx('card', going && 'going', t.checked && 'done')} ...${dnd} onContextMenu=${head ? null : taskCtx(t)} onClick=${e => { onLinkClick(e); if (!e.defaultPrevented) UI.openTask(t.id); }}>
     ${head ? null : html`<${Chk} t=${t} onClick=${go}/>`}
     <div class="t-body">
       <div class="t-content" style=${head ? { fontWeight: 700 } : null}>${mdInline(titleOf(t))}</div>
       ${t.description && !t.checked ? html`<div class="t-desc">${mdInline(firstLine(t.description))}</div>` : null}
+      <${WhyLine} t=${t}/>
       <${Meta} t=${t} showProj=${showProj} showQ=${showQ} noDate=${noDate}/>
     </div></div>`;
 }
@@ -1869,7 +1960,7 @@ function RepeatMenu({ due, onPick, close }) {
       <div class="row"><button class="btn pri" disabled=${!ok} onClick=${() => apply(q)}>Set repeat</button></div></div></div>`;
 }
 
-/* ===== Views: sidebar, lists, boards, upcoming, filters and labels, completed, matrix ===== */
+/* ===== Views: sidebar, lists, boards, upcoming, filters and labels, closed, matrix ===== */
 const VIEWS = ['inbox', 'today', 'upcoming', 'matrix', 'filters-labels', 'completed'];
 function parseHash() {
   const hs = (location.hash || '').replace(/^#/, ''), m = /^(project|label|filter)-(.+)$/.exec(hs);
@@ -1947,7 +2038,7 @@ function Sidebar({ route, toggle }) {
       <${NavItem} on=${route.view === 'upcoming'} icon=${html`<${Ic} n="upcoming"/>`} label="Upcoming" onClick=${() => go('upcoming')} onDropTask=${dueTo(addDays(today, 1))}/>
       <${NavItem} on=${route.view === 'matrix'} icon=${html`<${Ic} n="matrix"/>`} label="Matrix" onClick=${() => go('matrix')}/>
       <${NavItem} on=${route.view === 'filters-labels' || route.view === 'label' || route.view === 'filter'} icon=${html`<${Ic} n="filters"/>`} label="Filters & Labels" onClick=${() => go('filters-labels')}/>
-      <${NavItem} on=${route.view === 'completed'} icon=${html`<${Ic} n="done"/>`} label="Completed" onClick=${() => go('completed')}/>
+      <${NavItem} on=${route.view === 'completed'} icon=${html`<${Ic} n="done"/>`} label="Closed" onClick=${() => go('completed')}/>
       ${favP.length + favL.length + favF.length ? html`<div class="side-h"><span class="tx">Favorites</span></div>
         ${favP.map(projItem)}
         ${favL.map(l => html`<${NavItem} key=${l.id} on=${route.view === 'label' && route.id === l.id} icon=${html`<span style=${{ color: colorOf(l.color), display: 'inline-grid' }}><${Ic} n="tag"/></span>`} label=${l.name} onClick=${() => go('label', l.id)}/>`)}
@@ -1997,7 +2088,7 @@ function DisplayBtn({ layout, onLayout, doneKey, sortKey }) {
     <${MI} icon="list" label="List" on=${layout === 'list'} close=${close} onClick=${() => onLayout('list')}/>
     <${MI} icon="board" label="Board" on=${layout === 'board'} close=${close} onClick=${() => onLayout('board')}/>
     ${sortKey ? html`<div class="msep"></div><div class="mlab">Sort by</div>${[['smart', 'Smart'], ['name', 'Name'], ['date', 'Date'], ['priority', 'Priority']].map(([k, l]) => html`<${MI} key=${k} icon="list" label=${l} on=${sortOf(sortKey) === k} close=${close} onClick=${() => setSettings({ sorts: { [sortKey]: k } })}/>`)}` : null}
-    ${doneKey ? html`<div class="msep"></div><${MI} icon="done" label="Completed tasks" on=${!!(S.settings.showDone || {})[doneKey]} close=${close} onClick=${() => setSettings({ showDone: { [doneKey]: !(S.settings.showDone || {})[doneKey] } })}/>` : null}
+    ${doneKey ? html`<div class="msep"></div><${MI} icon="done" label="Closed tasks" on=${!!(S.settings.showDone || {})[doneKey]} close=${close} onClick=${() => setSettings({ showDone: { [doneKey]: !(S.settings.showDone || {})[doneKey] } })}/>` : null}
   </div>`, { align: 'right' });
   return html`<button class="tbtn" onClick=${open}><${Ic} n="sliders" s=${20}/><span class="only-d">Display${n ? ': ' + n : ''}</span></button>`;
 }
@@ -2178,14 +2269,19 @@ function TaskListView({ title, tasks, note, defaults, sideOpen, toggle }) {
   </div></div>`;
 }
 
-/* ---- completed ---- */
-function CompletedView({ sideOpen, toggle }) {
-  const st = S.settings, done = [...S.tasks.values()].filter(t => t.checked).sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || ''))).slice(0, 300), by = [];
-  for (const t of done) { const d = t.completedAt ? ymd(new Date(t.completedAt)) : 'Earlier'; if (!by.length || by[by.length - 1].d !== d) by.push({ d, list: [] }); by[by.length - 1].list.push(t); }
+/* ---- closed: every task that left the list, as done or as not needed (the address stays #completed) ---- */
+function ClosedView({ sideOpen, toggle }) {
+  const st = S.settings, [f, setF0] = useState(() => { const v = ls.get('closedf', 'all'); return v === 'done' || v === 'notneeded' ? v : 'all'; }), setF = v => { setF0(v); ls.set('closedf', v); };
+  const all = [...S.tasks.values()].filter(t => t.checked), nDone = all.filter(t => closedAs(t) === 'done').length, nNn = all.length - nDone;
+  const list = all.filter(t => f === 'all' || closedAs(t) === f).sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || ''))), shown = list.slice(0, 300), by = [];
+  for (const t of shown) { const d = t.completedAt ? ymd(new Date(t.completedAt)) : 'Earlier'; if (!by.length || by[by.length - 1].d !== d) by.push({ d, list: [] }); by[by.length - 1].list.push(t); }
   return html`<${Topbar} sideOpen=${sideOpen} toggle=${toggle}/><div class="view"><div class="col800">
-    <${Head} title="Completed" sub=${countSub(done.length)}/>
+    <${Head} title="Closed" sub=${html`<${Ic} n="done" s=${16}/><span>${nDone} done · ${nNn} not needed</span>`}/>
+    <div class="seg closed-f" role="group" aria-label="Which closed tasks to show">
+      ${[['all', 'All', all.length], ['done', 'Done', nDone], ['notneeded', 'Not needed', nNn]].map(([k, l, n]) => html`<button key=${k} class=${cx(f === k && 'on')} aria-pressed=${f === k ? 'true' : 'false'} onClick=${() => setF(k)}><span>${l}</span><span class="n">${n}</span></button>`)}</div>
     ${by.map(g => html`<div key=${g.d}><${SecHead} title=${g.d === 'Earlier' ? 'Earlier' : dayHeader(g.d, st)} n=${g.list.length}/>${g.list.map(t => html`<${TaskItem} key=${t.id} t=${t} showProj/>`)}</div>`)}
-    ${done.length ? null : html`<${Empty} icon="done" title="Nothing completed yet">Tasks you check off are kept here, so you can reopen them.<//>`}
+    ${list.length > shown.length ? html`<div class="showdone">Showing the newest ${shown.length} of ${list.length}.</div>` : null}
+    ${list.length ? null : html`<${Empty} icon=${f === 'notneeded' ? 'notneeded' : 'done'} title=${f === 'notneeded' ? 'Nothing was closed as not needed' : f === 'done' ? 'Nothing done yet' : 'Nothing closed yet'}>Every task that leaves the list is kept here, as done or as not needed, so it is always clear why it is gone.<//>`}
   </div></div>`;
 }
 
@@ -2199,7 +2295,7 @@ function MatrixTask({ r, no }) {
     onDragStart: ev => { DRAG = { id: t.id }; ev.dataTransfer.effectAllowed = 'move'; try { ev.dataTransfer.setData('text/plain', t.id); } catch (_) { /* ignore */ } ev.currentTarget.classList.add('dragging'); },
     onDragEnd: ev => { DRAG = null; ev.currentTarget.classList.remove('dragging'); },
   };
-  return html`<div class=${cx('mt', going && 'going')} ...${dnd} title=${e.reason || null} onClick=${() => UI.openTask(t.id)}>
+  return html`<div class=${cx('mt', going && 'going')} ...${dnd} title=${e.reason || null} onContextMenu=${taskCtx(t)} onClick=${() => UI.openTask(t.id)}>
     ${no ? html`<span class="no" aria-label=${'Do number ' + no}>${no}</span>` : null}
     <span class=${'pd p' + (t.priority || 4)} aria-hidden="true"></span>
     <${Chk} t=${t} onClick=${go}/>
@@ -2314,8 +2410,10 @@ function TaskDetail({ id, close }) {
     : (e.reason ? e.reason.replace(/\.$/, '') + '. ' : '') + (e.tier === 0 ? 'Urgent: due today or overdue.' : e.tier === 1 ? 'Urgent by your rules, whatever the date.' : e.tier === 2 && e.start ? 'Urgent: time to start, so the deadline does not surprise you (start date ' + fmtDay(e.start, st, true) + ').' : e.tier === 2 ? (win === 1 ? 'Urgent: due tomorrow.' : 'Urgent: due within ' + win + ' days.') : e.mode === 'no' ? 'Marked not time-critical.' : e.n != null ? 'Not urgent yet: due in ' + e.n + ' days.' : 'Not urgent: no date.');
   const [going, go2] = [false, () => A.toggleTask(id)];
   const stat = statusOf(t), tl = head ? [] : timelineOf(t), stale = head ? 0 : storyStale(t);
+  const cAs = closedAs(t), cWhy = closedWhy(t);
   const statMenu = ev => UI.pop(ev.currentTarget, c => html`<div class="menu">
-      ${[[null, 'Automatic'], ['todo', STATUS.todo], ['doing', STATUS.doing], ['waiting', STATUS.waiting]].map(([k, l]) => html`<${MI} key=${l} label=${l} on=${(t.status || null) === k} close=${c} onClick=${() => A.updateTask(id, { status: k })}/>`)}</div>`, { width: 200 });
+      ${t.checked ? closeItems(t, c) : html`${[[null, 'Automatic'], ['todo', STATUS.todo], ['doing', STATUS.doing], ['waiting', STATUS.waiting]].map(([k, l]) => html`<${MI} key=${l} label=${l} on=${(t.status || null) === k} close=${c} onClick=${() => A.updateTask(id, { status: k })}/>`)}
+        <div class="msep"></div><div class="mlab">Close it as</div>${closeItems(t, c)}`}</div>`, { width: 250 });
   return html`<div class="scrim" onMouseDown=${ev => { if (ev.target === ev.currentTarget) shut(); }}>
     <div class="detail" role="dialog" aria-label="Task details" onClick=${onLinkClick}>
       <div class="dt-h">
@@ -2337,6 +2435,8 @@ function TaskDetail({ id, close }) {
                   <textarea ref=${dRef} id="dt-desc" class="de" rows="2" value=${de} placeholder="Description" aria-label="Description" onInput=${ev => setDe(ev.target.value)} onKeyDown=${keys}></textarea>
                   <div class="row"><button class="btn sec" onClick=${() => setEdit(null)}>Cancel</button><button class="btn pri" onClick=${save}>Save</button></div></div>`
                 : html`<div class="dt-title" style=${t.checked ? { textDecoration: 'line-through', color: 'var(--fg-3)' } : null} onClick=${ev => { if (!ev.target.closest('a')) startEdit('title'); }}>${mdInline(titleOf(t))}</div>
+                  ${t.checked && !head ? html`<div class=${cx('dt-out', cAs === 'notneeded' && 'nn')}><${Ic} n=${cAs === 'notneeded' ? 'notneeded' : 'done'} s=${18}/>
+                    <div><b>${STATUS[cAs]}</b>${t.completedAt ? ' · ' + fmtStamp(t.completedAt) : ''}${t.closedBy === 'claude' ? ' · closed by Claude' : ''}${cWhy ? html`<div class="why">${(cAs === 'notneeded' ? 'Why: ' : 'Result: ') + cWhy}</div>` : null}</div></div>` : null}
                   <div class=${cx('dt-descv', !t.description && 'ph')} onClick=${ev => { if (!ev.target.closest('a')) startEdit('desc'); }}>
                     ${t.description ? html`<${Md} text=${t.description}/>` : html`<span style="display:inline-flex;gap:6px;align-items:center"><${Ic} n="desc" s=${16}/>Description</span>`}</div>`}
             </div>
@@ -2383,8 +2483,8 @@ function TaskDetail({ id, close }) {
           <div class="sf"><div class="lb">Priority</div>
             <button class="val" onClick=${ev => UI.pop(ev.currentTarget, c => html`<${PriorityMenu} value=${t.priority} close=${c} onPick=${v => A.updateTask(id, { priority: v })}/>`)}><${Flag} p=${t.priority || 4} s=${16}/><span class="tx">P${t.priority || 4}</span></button></div>
           ${head ? null : html`<div class="sf"><div class="lb">Status</div>
-            ${t.checked ? html`<div class="val" style="cursor:default"><span class=${'stdot ' + stat}></span><span class="tx">Done</span></div>`
-              : html`<button class="val" onClick=${statMenu}><span class=${'stdot ' + stat}></span><span class="tx">${STATUS[stat]}${t.status ? '' : ' (automatic)'}</span></button>`}</div>`}
+            <button class="val" id="dt-status" onClick=${statMenu}><span class=${'stdot ' + stat}></span><span class="tx">${STATUS[stat]}${t.checked || t.status ? '' : ' (automatic)'}</span></button>
+            ${cWhy ? html`<div class="qwhy">${(cAs === 'notneeded' ? 'Why: ' : 'Result: ') + cWhy}</div>` : null}</div>`}
           <div class="sf"><div class="lb">Labels<span class="sp"></span>
               <button class="ibtn" style="width:22px;height:22px" aria-label="Edit labels" onClick=${ev => UI.pop(ev.currentTarget, () => html`<${LabelPicker} value=${t.labels || []} onChange=${v => { A.ensureLabels(v); A.updateTask(id, { labels: v }); }}/>`, { align: 'right' })}><${Ic} n="plus" s=${16}/></button></div>
             ${(t.labels || []).length ? html`<div class="lchips">${t.labels.map(l => html`<span class="lchip" key=${l}>${l}<button class="x" aria-label=${'Remove label ' + l} onClick=${() => A.updateTask(id, { labels: t.labels.filter(x => x !== l) })}><${Ic} n="close" s=${12}/></button></span>`)}</div>` : null}</div>
@@ -2393,7 +2493,7 @@ function TaskDetail({ id, close }) {
             <div class="qwhy">${why} ${e.by === 'user' ? html`<button onClick=${() => clearQuadrant(id)}>Let the rules decide</button>` : e.by === 'claude' ? '(Sorted by Claude.)' : '(Keyword rule, not yet read by Claude.)'}</div></div>`}
           <div class="sf" style="font-size:12px;color:var(--fg-2)">
             ${t.createdAt ? html`<div>Added ${fmtStamp(t.createdAt)}</div>` : null}
-            ${t.checked && t.completedAt ? html`<div>Completed ${fmtStamp(t.completedAt)}</div>` : null}
+            ${t.checked && t.completedAt ? html`<div>${cAs === 'notneeded' ? 'Closed as not needed' : 'Done'} ${fmtStamp(t.completedAt)}${t.closedBy === 'claude' ? ', by Claude' : ''}</div>` : null}
             ${t.duration ? html`<div>Takes about ${fmtDur(t.duration)}</div>` : null}
             ${t.todoistId ? html`<div><a data-ext="1" href=${'https://app.todoist.com/app/task/' + t.todoistId} target="_blank" rel="noopener noreferrer" style="text-decoration:underline">Open the original in Todoist</a></div>` : null}
           </div>
@@ -2406,7 +2506,30 @@ function TaskDetail({ id, close }) {
 function ConfirmDialog({ o, close }) {
   return html`<div class="scrim" style="z-index:250" onMouseDown=${e => { if (e.target === e.currentTarget) close(); }}><div class="dlg" role="alertdialog" aria-label=${o.title}>
     <h2>${o.title}</h2><p>${o.text}</p>
-    <div class="row"><button class="btn sec" onClick=${close}>Cancel</button><button class=${cx('btn pri')} onClick=${() => { close(); o.onOk(); }}>${o.ok || 'OK'}</button></div></div></div>`;
+    <div class="row"><button class="btn sec" onClick=${close}>Cancel</button>${o.alt ? html`<button class="btn sec" onClick=${() => { close(); o.alt.fn(); }}>${o.alt.label}</button>` : null}<button class=${cx('btn pri')} onClick=${() => { close(); o.onOk(); }}>${o.ok || 'OK'}</button></div></div></div>`;
+}
+/** "Not needed": the task leaves the list without being done. The reason is optional: one tap on a ready one, a few words, or nothing.
+    A repeating task is skipped for this time unless he stops it for good. On a task already closed as not needed it edits the reason. */
+function NotNeededDialog({ id, close }) {
+  const t = S.tasks.get(id), edit = !!t && t.closedAs === 'notneeded' && t.checked, cur = edit ? closedWhy(t) : '';
+  const c0 = CLOSE_REASONS.find(r => cur === r || cur.startsWith(r + ': ')) || '';
+  const [chip, setChip] = useState(c0), [txt, setTxt] = useState(c0 ? cur.slice(c0.length + 2) : cur), [once, setOnce] = useState(true), ref = useFocus();
+  useEffect(() => { if (!t) close(); }, [!t]);
+  if (!t) return null;
+  const rec = !t.checked && !!(t.due && t.due.recurring && t.due.string), why = [chip, txt.trim()].filter(Boolean).join(': ');
+  const submit = e => { e.preventDefault(); close(); if (!(rec && once && A.nextRound(id, 'skip', why))) A.closeTask(id, 'notneeded', why); };
+  return html`<div class="scrim" style="z-index:250" onMouseDown=${e => { if (e.target === e.currentTarget) close(); }}><form class="dlg nn-dlg" role="dialog" aria-label="Not needed" onSubmit=${submit}>
+    <h2>${edit ? 'Why it was not needed' : 'Not needed'}</h2>
+    <p><b>${clip(plainText(titleOf(t)) || 'This task', 90)}</b>${edit ? '' : t.checked ? ' changes from done to not needed.' : rec ? ' repeats (' + t.due.string + ').' : ' leaves the list without being done. It stays under Closed, marked as not needed.'}</p>
+    ${rec ? html`<div class="seg" role="group" aria-label="How long">
+        <button type="button" class=${cx(once && 'on')} aria-pressed=${once ? 'true' : 'false'} onClick=${() => setOnce(true)}>Skip this time</button>
+        <button type="button" class=${cx(!once && 'on')} aria-pressed=${once ? 'false' : 'true'} onClick=${() => setOnce(false)}>Stop for good</button></div>
+      <p class="nn-note">${once ? 'It moves to its next date and keeps repeating.' : 'It stops repeating and stays under Closed, marked as not needed.'}</p>` : null}
+    <div class="nn-lb">Why? <span>Optional</span></div>
+    <div class="chips">${CLOSE_REASONS.map(r => html`<button type="button" key=${r} class=${cx('chip', chip === r && 'on')} aria-pressed=${chip === r ? 'true' : 'false'} onClick=${() => setChip(chip === r ? '' : r)}>${r}</button>`)}</div>
+    <input ref=${ref} id="nn-why" class="fld" value=${txt} maxlength="200" autocomplete="off" aria-label="Reason in your own words" placeholder=${chip ? 'Add a few words' : 'Or say it in your own words'} onInput=${e => setTxt(e.target.value)}/>
+    <div class="row" style="margin-top:16px"><button type="button" class="btn sec" onClick=${close}>Cancel</button><button type="submit" class="btn pri">${edit ? 'Save' : rec && once ? 'Skip this time' : 'Mark not needed'}</button></div>
+  </form></div>`;
 }
 function FormDialog({ f, close }) {
   const [v, setV] = useState({ ...f.initial }), ref = useFocus();
@@ -2428,7 +2551,7 @@ function SearchModal({ close }) {
   const [q, setQ] = useState(''), [idx, setIdx] = useState(0), ref = useRef(null), I = ix();
   useEffect(() => { if (ref.current) ref.current.focus(); }, []);
   const f = q.trim().toLowerCase(), items = [];
-  const navs = [['Inbox', 'inbox', 'inbox'], ['Today', 'today', 'cal'], ['Upcoming', 'upcoming', 'upcoming'], ['Matrix', 'matrix', 'matrix'], ['Filters & Labels', 'filters-labels', 'filters'], ['Completed', 'completed', 'done']];
+  const navs = [['Inbox', 'inbox', 'inbox'], ['Today', 'today', 'cal'], ['Upcoming', 'upcoming', 'upcoming'], ['Matrix', 'matrix', 'matrix'], ['Filters & Labels', 'filters-labels', 'filters'], ['Closed', 'completed', 'done']];
   if (!f) {
     navs.forEach(([l, v, ic]) => items.push({ icon: html`<${Ic} n=${ic} s=${18}/>`, label: 'Go to ' + l, fn: () => go(v) }));
     I.projects.forEach(p => items.push({ icon: html`<${Hash} color=${p.color} s=${18}/>`, label: p.name, fn: () => go('project', p.id) }));
@@ -2605,14 +2728,14 @@ function App() {
   useStore();
   const [route, setRoute] = useState(parseHash()), [sideOpen, setSideOpen] = useState(() => ls.get('side', true)), [drawer, setDrawer] = useState(false);
   const [pops, setPops] = useState([]), [toasts, setToasts] = useState([]);
-  const [qa, setQa] = useState(null), [detail, setDetail] = useState(null), [find, setFind] = useState(false), [prefs, setPrefs] = useState(null), [dlg, setDlg] = useState(null), [form, setForm] = useState(null);
-  const live = useRef({}); live.current = { pops, qa, detail, find, prefs, dlg, form, drawer, sideOpen, route };
+  const [qa, setQa] = useState(null), [detail, setDetail] = useState(null), [find, setFind] = useState(false), [prefs, setPrefs] = useState(null), [dlg, setDlg] = useState(null), [form, setForm] = useState(null), [nn, setNn] = useState(null);
+  const live = useRef({}); live.current = { pops, qa, detail, find, prefs, dlg, form, nn, drawer, sideOpen, route };
   UI.pop = (anchor, renderFn, opts) => {
     const r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : anchor || { left: 80, right: 80, top: 80, bottom: 80 };
     setPops(p => [...p, { id: uid(), rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }, render: renderFn, opts: opts || {} }]);
   };
-  UI.toast = (msg, fn, label) => { const id = uid(); setToasts(t => [...t.slice(-2), { id, msg, fn, label }]); setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), fn ? 7000 : 4500); };
-  UI.openTask = id => setDetail(id); UI.quickAdd = d => setQa(d || {}); UI.confirm = o => setDlg(o); UI.form = f => setForm(f);
+  UI.toast = (msg, fn, label, more) => { const id = uid(); setToasts(t => [...t.slice(-2), { id, msg, fn, label, more }]); setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), fn ? 7000 : 4500); };
+  UI.openTask = id => setDetail(id); UI.quickAdd = d => setQa(d || {}); UI.confirm = o => setDlg(o); UI.form = f => setForm(f); UI.notNeeded = id => setNn(id);
   UI.settings = sec => setPrefs(sec || 'general'); UI.search = () => setFind(true); UI.closeSide = () => setDrawer(false);
   const toggleSide = () => { if (isPhone()) setDrawer(d => !d); else setSideOpen(o => { ls.set('side', !o); return !o; }); };
   useEffect(() => {
@@ -2621,13 +2744,13 @@ function App() {
     const onKey = e => {
       const s = live.current;
       if (e.key === 'Escape') {
-        if (s.pops.length) setPops(p => p.slice(0, -1)); else if (s.dlg) setDlg(null); else if (s.form) setForm(null); else if (s.find) setFind(false);
+        if (s.pops.length) setPops(p => p.slice(0, -1)); else if (s.dlg) setDlg(null); else if (s.nn) setNn(null); else if (s.form) setForm(null); else if (s.find) setFind(false);
         else if (s.qa) setQa(null); else if (s.prefs) setPrefs(null); else if (s.detail) setDetail(null); else if (s.drawer) setDrawer(false);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setFind(true); return; }
       const el = e.target, typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
-      if (typing || e.metaKey || e.ctrlKey || e.altKey || s.qa || s.find || s.prefs || s.dlg || s.form || s.pops.length) return;
+      if (typing || e.metaKey || e.ctrlKey || e.altKey || s.qa || s.find || s.prefs || s.dlg || s.form || s.nn || s.pops.length) return;
       const k = e.key.toLowerCase();
       if (Date.now() - gAt < 1200) { gAt = 0; const to = { i: 'inbox', t: 'today', u: 'upcoming', x: 'matrix', c: 'completed', f: 'filters-labels' }[k]; if (to) { e.preventDefault(); setDetail(null); go(to); } return; }
       if (k === 'g') { gAt = Date.now(); return; }
@@ -2662,7 +2785,7 @@ function App() {
   else if (route.view === 'upcoming') view = html`<${UpcomingView} ...${vp}/>`;
   else if (route.view === 'matrix') view = html`<${MatrixView} ...${vp}/>`;
   else if (route.view === 'filters-labels') view = html`<${FiltersLabelsView} ...${vp}/>`;
-  else if (route.view === 'completed') view = html`<${CompletedView} ...${vp}/>`;
+  else if (route.view === 'completed') view = html`<${ClosedView} ...${vp}/>`;
   else if (route.view === 'label') { const l = S.labels.get(route.id); view = html`<${TaskListView} title=${l ? l.name : 'Label'} tasks=${l ? ix().active.filter(t => (t.labels || []).includes(l.name)) : []} defaults=${l ? { labels: [l.name] } : null} ...${vp}/>`; }
   else if (route.view === 'filter') {
     const f = S.filters.get(route.id), fn = f ? filterFn(f.query) : null;
@@ -2690,15 +2813,17 @@ function App() {
     ${find ? html`<${SearchModal} close=${() => setFind(false)}/>` : null}
     ${prefs ? html`<${SettingsModal} section=${prefs} close=${() => setPrefs(null)}/>` : null}
     ${form ? html`<${FormDialog} f=${form} close=${() => setForm(null)}/>` : null}
+    ${nn ? html`<${NotNeededDialog} key=${nn} id=${nn} close=${() => setNn(null)}/>` : null}
     ${dlg ? html`<${ConfirmDialog} o=${dlg} close=${() => setDlg(null)}/>` : null}
     ${pops.map(p => html`<${PopView} key=${p.id} p=${p} close=${() => setPops(x => x.filter(y => y.id !== p.id))}/>`)}
     <div class="toastbox" role="status" aria-live="polite">${toasts.map(t => html`<div class="toast" key=${t.id}><span>${t.msg}</span>
-      ${t.fn ? html`<button onClick=${() => { t.fn(); setToasts(x => x.filter(y => y.id !== t.id)); }}>${t.label || 'Undo'}</button>` : null}</div>`)}</div>
+      ${t.fn ? html`<button onClick=${() => { t.fn(); setToasts(x => x.filter(y => y.id !== t.id)); }}>${t.label || 'Undo'}</button>` : null}
+      ${t.more ? html`<button onClick=${() => { t.more.fn(); setToasts(x => x.filter(y => y.id !== t.id)); }}>${t.more.label}</button>` : null}</div>`)}</div>
   </div>`;
 }
 
 window.__yk_place = matrixPlace;
-window.__yk = { S, A, DateNL, go, eisOf, parseQuick, GSD, Vault, noteOf, vaultFiles, statusOf, timelineOf, outlineOf };
+window.__yk = { S, A, DateNL, go, eisOf, parseQuick, GSD, Vault, noteOf, vaultFiles, statusOf, timelineOf, outlineOf, closedAs, UI };
 takeTaskHash();
 if (GSD) {
   // Standalone app: wait for the sign-in, then run on the synced local database.
