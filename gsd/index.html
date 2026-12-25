@@ -307,6 +307,8 @@ button.sync:hover{background:var(--side-hover)}
 /* The head of the card: the task's name and what else the choice does (sub-tasks close with it, it is the last time).
    It stays in sight when a low screen makes the card scroll, also when the card opens upward and starts at its lower end. */
 .cc-h{flex:none;position:sticky;top:0;z-index:1;background:var(--pop)}
+/* right under the top of the window there is no room for the head above the first line: it then lies below the lines */
+.pop.low .cc-h{order:99;top:auto;bottom:0;border-top:1px solid var(--line-2)}
 .cc-t{height:26px;line-height:26px;flex:none;padding:0 8px;font-size:12px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cc-note{padding:0 8px 6px;font-size:12px;line-height:16px;color:var(--fg)}
 .cc>.mi{height:36px;min-height:36px;flex:none;font-weight:600;touch-action:manipulation}
