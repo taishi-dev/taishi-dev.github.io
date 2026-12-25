@@ -288,7 +288,7 @@ button.sync:hover{background:var(--side-hover)}
 .nn-dlg .chip:hover{background:var(--bg-hover)}
 .nn-dlg .chip.on:hover{background:var(--bg-active)}
 .nn-dlg .fld{height:38px;font-size:16px}
-.popwrap{position:fixed;inset:0;z-index:200}
+.popwrap{position:fixed;inset:0;z-index:310}   /* above the messages (300): a message about the task closed before must never lie on a card or menu that is open */
 .pop{position:fixed;background:var(--pop);border-radius:10px;box-shadow:var(--shadow-pop);max-height:calc(100% - 16px);overflow:auto;min-width:180px}
 .menu{padding:4px}
 .mi{display:flex;align-items:center;gap:10px;width:100%;min-height:32px;padding:4px 8px;border-radius:6px;font-size:13px;color:var(--fg)}
@@ -300,19 +300,30 @@ button.sync:hover{background:var(--side-hover)}
 .mi.on .tx{font-weight:600}
 .msep{height:1px;background:var(--line-2);margin:4px 0}
 .mlab{font-size:12px;color:var(--fg-2);font-weight:600;padding:6px 8px 2px}
-/* the close step: a card that lies on the task's circle. askClose() counts on these heights: a line 36px (44px on a phone), the name line 26px, padding 4px */
+/* the close step: a card that lies on the task's circle. Its first line is put under the pointer by measuring (PopView), so these sizes may change */
 .cc{display:flex;flex-direction:column;width:272px;max-width:calc(100vw - 8px);padding:4px;user-select:none;-webkit-user-select:none}
 .pop.up .cc{flex-direction:column-reverse}
-.pop.up .cc-t{order:99}
+.pop.up .cc-h{order:99}
+/* The head of the card: the task's name and what else the choice does (sub-tasks close with it, it is the last time).
+   It stays in sight when a low screen makes the card scroll, also when the card opens upward and starts at its lower end. */
+.cc-h{flex:none;position:sticky;top:0;z-index:1;background:var(--pop)}
 .cc-t{height:26px;line-height:26px;flex:none;padding:0 8px;font-size:12px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cc-note{padding:0 8px 6px;font-size:12px;line-height:16px;color:var(--fg)}
 .cc>.mi{height:36px;min-height:36px;flex:none;font-weight:600;touch-action:manipulation}
-.cc>.mi:focus-visible{background:var(--bg-hover);outline:none}
+.cc>.mi:focus-visible{background:var(--bg-hover);outline:2px solid var(--p3);outline-offset:-2px}
 .cc>.mi.cc-more{font-weight:400;color:var(--fg-2)}
 .cc-why{padding:8px 8px 6px}
 .cc-lb{font-size:12px;color:var(--fg-2);font-weight:600;margin-bottom:6px}
-.cc .chip{touch-action:manipulation;color:var(--fg)}
-.cc .chip:hover,.cc .chip:focus-visible{background:var(--bg-hover);outline:none}
-.cc-note{font-size:12px;color:var(--fg-3);margin-top:8px}
+.cc .chip{touch-action:manipulation;color:var(--fg);position:relative}
+.cc .chip:hover,.cc .chip:focus-visible{background:var(--bg-hover)}
+/* fingers: on a phone by its width, and on any touch screen (a tablet, a phone held sideways). Lines 44px; a reason looks 34px and takes taps on 44px */
+@media (max-width:750px),(pointer:coarse){
+  .cc{width:292px}
+  .cc>.mi{height:44px;min-height:44px;font-size:15px}
+  .cc .chips{gap:10px 6px}
+  .cc .chip{height:34px;font-size:13px;padding:0 12px}
+  .cc .chip::after{content:"";position:absolute;left:0;right:0;top:-6px;bottom:-6px}
+}
 .chk{touch-action:manipulation}
 .mrow{display:flex;gap:2px;padding:2px 6px 4px;align-items:center}
 .mrow .ibtn{width:32px;height:32px}
@@ -606,9 +617,6 @@ textarea.fld{height:auto;padding:8px;line-height:1.5}
   .pop.sheet{left:0!important;right:0!important;top:auto!important;bottom:0!important;width:100%!important;max-width:none;border-radius:14px 14px 0 0;max-height:80%;padding-bottom:env(safe-area-inset-bottom,0px)}
   .pop.sheet .sch,.pop.sheet .timebox{width:100%}
   .pop.sheet .mi{min-height:42px;font-size:15px}
-  .cc{width:292px}
-  .cc>.mi{height:44px;min-height:44px;font-size:15px}
-  .cc .chip{height:34px;font-size:13px;padding:0 12px}
   .popwrap.sheetwrap{background:var(--scrim)}
   .view.full.fit{padding-bottom:calc(60px + env(safe-area-inset-bottom,0px))}
   .mx-wrap.blk{gap:8px}
