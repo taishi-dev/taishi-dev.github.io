@@ -704,19 +704,26 @@ const DateNL = (() => {
     if (!sp) return null;
     let time = sp.time || null; delete sp.time;
     const ends = [];                                 // where an end was typed: [from, to)
+    let end = null;                                  // the end that was typed last: a date ({ k: where its text starts, date }) or a length ({ n, u })
     for (let guard = 0; guard < 4; guard++) {
       let mm, t, d; const j0 = j;
       if ((mm = at(TAILS.start, s, j)) && (d = pDate(s, TAILS.start.lastIndex, { ...o, loose: true }))) { sp.start = d.date; j = d.end; continue; }
-      if ((mm = at(TAILS.until, s, j)) && (d = pDate(s, TAILS.until.lastIndex, { ...o, loose: true }))) { sp.until = d.date; j = d.end; ends.push([j0, j]); continue; }
-      if ((mm = at(TAILS.forN, s, j))) {
-        const n = +mm[1], u = mm[2].toLowerCase(), b = sp.start || o.today;
-        sp.until = u === 'day' ? add(b, n) : u === 'week' ? add(b, 7 * n) : u === 'month' ? addMonths(b, n) : addMonths(b, 12 * n); j = TAILS.forN.lastIndex; ends.push([j0, j]); continue;
-      }
+      if ((mm = at(TAILS.until, s, j))) { const k = TAILS.until.lastIndex; if ((d = pDate(s, k, { ...o, loose: true }))) { end = { k, date: d.date }; j = d.end; ends.push([j0, j]); continue; } }
+      if ((mm = at(TAILS.forN, s, j))) { end = { n: +mm[1], u: mm[2].toLowerCase() }; j = TAILS.forN.lastIndex; ends.push([j0, j]); continue; }
       if ((mm = at(TAILS.sp, s, j))) {
         const k = TAILS.sp.lastIndex - (/at\s+$/i.test(mm[0]) ? mm[0].replace(/^\s+/, '').length : 0);
         if ((t = pTime(s, k, true))) { time = t.time; j = t.end; continue; }
       }
       break;
+    }
+    // The end is worked out last, from the first date of the series, whatever the order of the words ("for 5 days from
+    // dec 1"). A length counts the days it names: "every day for 3 days" is three times, its end is the third day. An end
+    // typed as a weekday or a day without a year that would lie before the first date is the one after it ("starting
+    // monday until friday" is the Friday of that week).
+    if (end) {
+      delete sp.until; const b = first(sp, sp.start || o.today);   // the first date of the series: from its start when one is given, also one that has passed
+      if (end.u) sp.until = add(end.u === 'day' ? add(b, end.n) : end.u === 'week' ? add(b, 7 * end.n) : end.u === 'month' ? addMonths(b, end.n) : addMonths(b, 12 * end.n), -1);
+      else { const d = end.date < b ? pDate(s, end.k, { ...o, today: b, loose: true }) : null; sp.until = d && d.date >= b ? d.date : end.date; }
     }
     // The wording is kept with the task and read again on every later day. An end typed in words that depend on the day
     // ("until friday", "for 3 days", "until nov 10" without a year) would move along with the days and never come: in
@@ -952,9 +959,16 @@ const roundOf = t => {
 const nextDate = t => { const r = roundOf(t); return (r && r.next) || null; };
 /** The sub-tasks that were closed in the same step as a closed task: they carry its closing time. */
 const closedWith = t => (t && t.checked && t.completedAt ? descendants(t.id).filter(k => k.checked && k.completedAt === t.completedAt) : []);
-/** Of those, the ones a change of the task's outcome takes along: they still carry the outcome and the reason they got in
-    that step. A sub-task that was given its own outcome or reason afterwards is its own matter. */
-const turnedWith = t => closedWith(t).filter(k => closedAs(k) === closedAs(t) && (k.closedWhy || null) === (t.closedWhy || null));
+/** Of those, the ones a change of the task's outcome takes along: they have the task's outcome and were not changed on
+    their own since that step. A sub-task that was given its own outcome or reason afterwards is its own matter, and
+    stays so when the task's outcome later happens to match it again (ownTurn). The task's own reason may have been
+    reworded since ("Change the reason…" changes only the task): its sub-tasks still follow it. */
+const TURN = /^(Changed to (done|not needed)|(Reason|Result)(: | removed))/;
+/** Whether a sub-task's outcome or reason was changed on its own since the close it shares with the task: its history
+    then has a line about that change which the task's history has no twin of (a change that took it along wrote one
+    line in each, at the same moment). */
+const ownTurn = (k, t) => { const T = Date.parse(t.completedAt) - 1000, at = x => logLines(x).filter(e => Date.parse(e.at) >= T && TURN.test(e.text)).map(e => Date.parse(e.at)), theirs = at(t); return at(k).some(a => !theirs.some(b => Math.abs(a - b) < 1000)); };
+const turnedWith = t => closedWith(t).filter(k => closedAs(k) === closedAs(t) && !ownTurn(k, t));
 const sameDue = (a, b) => !!a && !!b && (a.date || null) === (b.date || null) && (a.time || null) === (b.time || null) && (a.string || '') === (b.string || '') && !!a.recurring === !!b.recurring;
 const OPENED = { checked: false, completedAt: null, closedAs: null, closedWhy: null, closedBy: null };
 const isOverdue = (t, today) => !!(t.due && t.due.date && (t.due.date < today));
@@ -1017,8 +1031,9 @@ const A = {
     const stands = k => { const c = S.tasks.get(k); return !!c && !!c.checked && closedAs(c) === as && (c.closedWhy || null) === why; };   // still as this step left it
     if (t.checked) {
       // The history keeps what the close itself was. A task closed outside the app (by a Claude session, or before the
-      // app wrote such lines) has no line for it: it gets one now, in the words of the close as it stands, before those change.
-      const say = k => { if (!closingSaid(k)) patch('tasks', k.id, { log: { ...(k.log || {}), [logKey()]: { at: k.completedAt, by: k.closedBy === 'claude' ? 'claude' : k.closedBy === 'you' ? 'you' : 'app', text: closeNote(closedAs(k), closedWhy(k)) } } }); };
+      // app wrote such lines) has no line for it: it gets one now, before the fields change again. It says what is still
+      // known of that close (closingLine): after an earlier change that is less than today's fields say.
+      const say = k => { const cl = closingLine(k); if (cl) patch('tasks', k.id, { log: { ...(k.log || {}), [logKey()]: cl } }); };
       if (t.closedAs === as) {                      // same outcome: only the line changes
         const old = t.closedWhy || null; if (why === (closedWhy(t) || null)) return;
         say(t); A.updateTask(id, { closedWhy: why });
@@ -1387,19 +1402,32 @@ function changeNotes(t, f) {
 
 const byWhen = (a, b) => ((Date.parse(a.at) || 0) - (Date.parse(b.at) || 0)) || String(a.k || '').localeCompare(String(b.k || ''));
 const logLines = t => Object.entries((t && t.log) || {}).filter(([, e]) => e && e.at && e.text).map(([k, e]) => ({ k, ...e })).sort(byWhen);
-const CLOSING = /^(Completed|Done\b|Not needed|Closed\b)/, ROUND = /^(Completed this round|Done this round|Done this time|Skipped this time|Not needed this time)/;
+// A session may word its own closing line freely ("Finished: sent it", "done", "Marked as done"): any of these is taken.
+const CLOSING = /^(completed?\b|done\b|finished\b|closed\b|closing\b|not needed|marked (as )?(done|completed?|not needed)|task (completed?|done|closed|finished))/i, ROUND = /^(completed this round|done this round|done this time|skipped this time|not needed this time)/i;
 /** Whether the history already holds the line for the close a task is in now. It is the last closing line that no
-    "Reopened" took back, written at the closing time. A line about one round of a repeating task is not it, a line from
-    before the task was reopened is not it, and a later "Changed to ..." is not it either. An open task needs none. */
+    "Reopened" took back, written at the closing time or after it. A line about one round of a repeating task is not it, a
+    line from before the task was reopened is not it, a line from long before the closing time belongs to an earlier close
+    (the task was reopened without a line), and a later "Changed to ..." is not it either. An open task needs none. */
 function closingSaid(t) {
   if (!(t && t.checked && t.completedAt)) return true;
   let cur = null, held = null;
   for (const e of logLines(t)) {
-    if (CLOSING.test(e.text) && !ROUND.test(e.text)) cur = e;
-    else if (/^Reopening undone/.test(e.text)) { cur = held; held = null; }
+    if (/^Reopening undone/.test(e.text)) { cur = held; held = null; }
     else if (/^Reopened/.test(e.text)) { held = cur; cur = null; }
+    else if (CLOSING.test(e.text) && !ROUND.test(e.text)) cur = e;
   }
-  return !!cur && Math.abs(Date.parse(cur.at) - Date.parse(t.completedAt)) < 120000;
+  return !!cur && Date.parse(cur.at) >= Date.parse(t.completedAt) - 120000;
+}
+/** The line for the close a task is in now, when its history holds none (it was closed elsewhere, or long ago): built
+    from its outcome fields. When the outcome or the reason was changed after that close, today's fields are no longer
+    what the close was: the first "Changed to ..." line then tells what it was before (the other outcome), and nothing
+    is known of its reason or of who closed it. A closing line in today's words would be untrue. */
+function closingLine(t) {
+  if (!(t && t.checked && t.completedAt) || closingSaid(t)) return null;
+  const T = Date.parse(t.completedAt), since = logLines(t).filter(e => Date.parse(e.at) >= T - 1000);
+  const turn = since.find(e => /^Changed to (done|not needed)/.test(e.text)), edited = since.some(e => /^(Reason|Result)(: | removed)/.test(e.text));
+  const as = turn ? (/^Changed to not needed/.test(turn.text) ? 'done' : 'notneeded') : closedAs(t);
+  return { at: t.completedAt, by: turn ? 'app' : t.closedBy === 'claude' ? 'claude' : t.closedBy === 'you' ? 'you' : 'app', text: closeNote(as, turn || edited ? '' : closedWhy(t)) };
 }
 /** Everything that happened to a task, oldest first: log entries, notes (comments), and what the dates imply. */
 function timelineOf(t) {
@@ -1408,16 +1436,8 @@ function timelineOf(t) {
   for (const [k, e] of log) ev.push({ k, at: e.at, by: e.by || 'you', text: e.text, link: e.link || null });
   for (const c of t.comments || []) ev.push({ at: c.postedAt || t.createdAt || '', by: 'note', text: c.content || '', note: true, link: c.attachment && c.attachment.url ? c.attachment.url : null });
   if (t.eis && t.eis.by === 'claude' && t.eis.at) ev.push({ at: t.eis.at, by: 'claude', text: 'Sorted into the matrix' + (t.eis.reason ? ': ' + t.eis.reason : '') });
-  // The closing entry. The app writes one into the log itself; a task closed elsewhere gets it here, from its outcome
-  // fields. When the outcome or the reason was changed after that close, today's fields are no longer what the close
-  // was: the first "Changed to ..." line then tells what it was before (the other outcome), and nothing is known of
-  // its reason or of who closed it. A closing line in today's words would be untrue.
-  if (t.checked && t.completedAt && !closingSaid(t)) {
-    const T = Date.parse(t.completedAt), since = logLines(t).filter(e => Date.parse(e.at) >= T - 1000);
-    const turn = since.find(e => /^Changed to (done|not needed)/.test(e.text)), edited = since.some(e => /^(Reason|Result)(: | removed)/.test(e.text));
-    const as = turn ? (/^Changed to not needed/.test(turn.text) ? 'done' : 'notneeded') : closedAs(t);
-    ev.push({ at: t.completedAt, by: turn ? 'app' : t.closedBy === 'claude' ? 'claude' : t.closedBy === 'you' ? 'you' : 'app', text: closeNote(as, turn || edited ? '' : closedWhy(t)) });
-  }
+  // The closing entry. The app writes one into the log itself; a task closed elsewhere gets it here.
+  const cl = closingLine(t); if (cl) ev.push(cl);
   return ev.sort(byWhen);
 }
 const WHO = { you: 'You', claude: 'Claude', app: '', note: 'Note', todoist: 'Todoist' };
@@ -1592,9 +1612,12 @@ function toggleShut(key) { if (SHUT.has(key)) SHUT.delete(key); else SHUT.add(ke
 /** KB.key: the last thing he did was press a key, not use the pointer or a finger. It decides whether the keyboard
     follows to the next task when a row leaves the list, and whether a box that opens takes the keyboard on a phone.
     KB.step counts what happens on the page (a message appears, he types) and KB.typed is its value at his latest
-    typing: Ctrl+Z asks them whether anything was typed since the newest message came. KB.fading counts the choices
-    that are still fading out and are not saved yet. KB.pt is where the pointer or the finger last let go. */
-const KB = { key: false, down: new Map(), step: 0, typed: 0, fading: 0, pt: null };
+    typing: Ctrl+Z asks them whether anything was typed since the step behind the newest message was made. KB.fading
+    counts the choices that are still fading out and are not saved yet; KB.as is the count at the moment such a choice
+    was made, for the message that comes when it is saved. KB.pt is where the pointer or the finger last let go. */
+const KB = { key: false, down: new Map(), step: 0, typed: 0, fading: 0, as: 0, pt: null };
+/** Whether an element takes typed text: a text field, not a checkbox, a button or a select. */
+const isText = t => { const tag = t && t.tagName; return !!t && (tag === 'TEXTAREA' || !!t.isContentEditable || (tag === 'INPUT' && !/^(checkbox|radio|button|submit|reset|range|color|file|image)$/i.test(t.type || ''))); };
 /** A key that is held down repeats. In this app a repeat never acts: a held Enter presses nothing and sends nothing
     (it only keeps adding lines in a long text), a held Esc closes one thing and not everything under it, a held shortcut
     runs once, and no held key goes on into what its first press opened or moved the keyboard to. Typing goes on only in
@@ -1605,8 +1628,7 @@ document.addEventListener('keydown', e => {
   if (!/^(Shift|Control|Alt|Meta|CapsLock)$/.test(k)) KB.key = true;
   if (!e.repeat) { KB.down.set(code, a); return; }
   if (/^(Arrow|Page|Home$|End$|Tab$|Backspace$|Delete$|Shift$|Control$|Alt$|Meta$)/.test(k)) return;
-  const t = e.target, tag = t && t.tagName;
-  const text = !!t && (tag === 'TEXTAREA' || !!t.isContentEditable || (tag === 'INPUT' && !/^(checkbox|radio|button|submit|reset|range|color|file|image)$/i.test(t.type || '')));
+  const t = e.target, tag = t && t.tagName, text = isText(t);
   let ok;
   if (k === 'Escape') ok = false;
   else if (k === 'Enter') ok = text && tag !== 'INPUT' && KB.down.get(code) === a && !e.ctrlKey && !e.metaKey && !(t.dataset && t.dataset.enter === 'send' && !e.shiftKey);   // only where Enter adds a line, in the field it was pressed in
@@ -1617,7 +1639,7 @@ document.addEventListener('keyup', e => { KB.down.delete(e.code || String(e.key 
 document.addEventListener('pointerdown', () => { KB.key = false; }, true);
 // where the finger or the mouse really was when it let go (see askClose)
 document.addEventListener('pointerup', e => { KB.pt = { x: e.clientX, y: e.clientY, t: e.timeStamp }; }, true);
-document.addEventListener('input', () => { KB.typed = ++KB.step; }, true);
+document.addEventListener('input', e => { if (isText(e.target)) KB.typed = ++KB.step; }, true);   // typing only: a select or a checkbox that changes is no text
 
 function PopView({ p, close }) {
   const ref = useRef(null), [pos, setPos] = useState(null), sheet = isPhone() && !p.opts.noSheet;
@@ -1691,7 +1713,7 @@ const Flag = ({ p, s = 18 }) => html`<span style=${{ color: 'var(--p' + p + ')',
 const ProjIcon = ({ p, s = 18 }) => (!p || p.isInbox || p.id === 'inbox' ? html`<${Ic} n="inbox" s=${s}/>` : html`<${Hash} color=${p.color} s=${s}/>`);
 /** Puts the cursor into a field when its box opens. Not on a phone that is used with fingers (the on-screen keyboard
     would cover the box), unless he came here with a keyboard. A narrow window on a computer is not a phone. */
-function useFocus() { const r = useRef(null); useEffect(() => { if (r.current && (KB.key || !(isPhone() && isTouch()))) r.current.focus(); }, []); return r; }
+function useFocus() { const r = useRef(null); useLayoutEffect(() => { if (r.current && (KB.key || !(isPhone() && isTouch()))) r.current.focus(); }, []); return r; }
 
 function Chk({ t, onClick }) {
   const nn = closedAs(t) === 'notneeded';
@@ -1710,6 +1732,11 @@ function CloseChoice({ t, close, run, kb }) {
   const was = useRef(!!(t && t.checked)), ref = useRef(null), keys = useRef(null), box = useRef(false), gone = !t || !!t.checked !== was.current;
   const home = () => setTimeout(() => kbHome(kb), 0);
   useEffect(() => { if (gone) close(); }, [gone]);
+  // What the card offers (its lines and what else the choice does) is fixed when it opens. When the task changes under
+  // it (another device, a Claude session) so that it would offer something else, or its lines would move away from under
+  // the finger, it closes and says so: a second tap on the same spot never saves what the first tap did not show.
+  const offer = useRef(null), moved = useRef(false), picked = useRef(false);
+  useEffect(() => { if (moved.current) { moved.current = false; close(); UI.toast('This task changed while its card was open. Nothing was saved: tap its circle again.'); } });
   useLayoutEffect(() => {
     const b = ref.current && ref.current.querySelector('button'); if (b) b.focus({ preventScroll: true });
     const h = e => { if (keys.current) keys.current(e); };
@@ -1746,7 +1773,9 @@ function CloseChoice({ t, close, run, kb }) {
     rd && rd.last ? 'Its last time: it does not repeat after this.' : rd && rd.unread ? 'It repeats (' + clip(String(t.due.string), 40) + '), but the app cannot work out its next date: this closes it for good.' : '',
   ].filter(Boolean);
   const name = plainText(titleOf(t)) || 'This task';
-  const pick = (fn, opens) => e => { if (e) e.stopPropagation(); box.current = !!opens; kb.all = [...document.querySelectorAll('.chk')]; close(); fn(); };
+  const now = rows.map(r => r[2]).join('|') + '#' + (more || '') + '#' + notes.join('|');
+  if (offer.current == null) offer.current = now; else if (offer.current !== now && !picked.current) moved.current = true;
+  const pick = (fn, opens) => e => { if (e) e.stopPropagation(); if (moved.current) return; picked.current = true; box.current = !!opens; kb.all = [...document.querySelectorAll('.chk')]; close(); fn(); };
   // A card that scrolls inside brings the line that has the keyboard into sight. Only the card scrolls, never the page behind it.
   const show = b => {
     const p = b.closest('.pop'); if (!p || p.scrollHeight <= p.clientHeight + 1) return;
@@ -1790,7 +1819,11 @@ function CloseChoice({ t, close, run, kb }) {
 }
 /** Opens the close step on a circle, at the point that was tapped. `run` lets the row fade before the task leaves the list. */
 function askClose(e, t, run) {
-  const el = e.currentTarget, r = el.getBoundingClientRect(), x = (r.left + r.right) / 2;
+  const el = e.currentTarget;
+  // A key press on a circle that was scrolled out of sight (it kept the keyboard while the list moved): the circle is
+  // brought back into sight first, so that the card opens where it can be seen and never above the window.
+  if (!(e.detail > 0)) { const v = el.getBoundingClientRect(), h = document.elementFromPoint((v.left + v.right) / 2, (v.top + v.bottom) / 2); if (!h || !el.contains(h)) el.scrollIntoView({ block: 'center' }); }
+  const r = el.getBoundingClientRect(), x = (r.left + r.right) / 2;
   // At the edge of the screen a browser may report a tap at the middle of the circle instead of where the finger was:
   // the card is laid on the finger, so that the second tap on the same spot finds its first line.
   const pt = KB.pt, cy = e.detail > 0 && pt && e.timeStamp - pt.t < 700 && Math.abs(pt.x - e.clientX) < 30 && Math.abs(pt.y - e.clientY) < 30 ? pt.y : e.clientY;
@@ -1818,7 +1851,8 @@ function kbHome(kb) {
 }
 function useComplete(t) {
   const [going, setGoing] = useState(false);
-  const fade = fn => { setGoing(true); KB.fading++; setTimeout(() => { KB.fading--; fn(); setGoing(false); }, 240); };
+  // The choice is made now and saved after the fade: what he types in between comes after it (see Ctrl+Z).
+  const fade = fn => { setGoing(true); KB.fading++; const s0 = ++KB.step; setTimeout(() => { KB.fading--; KB.as = s0; try { fn(); } finally { KB.as = 0; } setGoing(false); }, 240); };
   return [going, e => { if (!going) askClose(e, t, fade); }];
 }
 
@@ -2069,14 +2103,14 @@ function TaskEditor({ task, defaults, big, keepOpen, onDone }) {
   const [deadline, setDeadline] = useState(task ? task.deadline || null : null);
   const [where, setWhere] = useState({ projectId: src.projectId || 'inbox', sectionId: src.sectionId || null, parentId: src.parentId || null });
   const [ignored, setIgnored] = useState(() => new Set(task ? parseQuick(task.content || '', { projectId: task.projectId }).toks.map(t => t.text) : []));
-  const [caret, setCaret] = useState(0), [sugIdx, setSugIdx] = useState(0);
+  const [caret, setCaret] = useState(0), [sugIdx, setSugIdx] = useState(0), [hid, setHid] = useState(null);   // hid: the text before the cursor at which Esc put the suggestions away
   const ta = useRef(null), da = useRef(null);
   const p = parseQuick(text, { ignored, projectId: where.projectId });
   const eDue = p.due !== undefined ? p.due : due, ePrio = p.priority || prio, eLabels = [...new Set([...labels, ...p.labels])], eDeadline = p.deadline || deadline;
   const eWhere = p.projectId ? { projectId: p.projectId, sectionId: p.sectionId || null, parentId: null } : p.sectionId ? { ...where, sectionId: p.sectionId, parentId: null } : where;
   const grow = el => { if (el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; } };
   useLayoutEffect(() => { grow(ta.current); grow(da.current); }, [text, desc]);
-  useEffect(() => { const el = ta.current; if (el) { el.focus(); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) { /* not focusable yet */ } } }, []);
+  useLayoutEffect(() => { const el = ta.current; if (el) { el.focus(); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) { /* not focusable yet */ } } }, []);
   const dueTok = () => p.toks.find(t => t.type === 'due');
   const ignoreDueTok = () => { const tk = dueTok(); if (tk) setIgnored(new Set([...ignored, tk.text])); };
   const can = p.content.trim().length > 0;
@@ -2098,7 +2132,7 @@ function TaskEditor({ task, defaults, big, keepOpen, onDone }) {
     if (keepOpen) { setText(''); setDesc(''); setIgnored(new Set()); setLabels(d0.labels || []); setPrio(d0.priority || 4); setDue(d0.due || null); setDeadline(null); if (ta.current) ta.current.focus(); }
     else if (onDone) onDone(id);
   };
-  const sm = /(?:^|\s)([#@])([^\s#@]*)$/.exec(text.slice(0, caret)); let sug = [];
+  const sm = hid === text.slice(0, caret) ? null : /(?:^|\s)([#@])([^\s#@]*)$/.exec(text.slice(0, caret)); let sug = [];
   if (sm) {
     const f = sm[2].toLowerCase();
     sug = sm[1] === '#' ? [projOf('inbox'), ...ix().projects].filter(x => x.name.toLowerCase().includes(f)).map(x => ({ label: x.name, ins: '#' + x.name, p: x }))
@@ -2114,6 +2148,7 @@ function TaskEditor({ task, defaults, big, keepOpen, onDone }) {
     if (e.isComposing || e.keyCode === 229) return;
     if (sug.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); setSugIdx(i => (i + (e.key === 'ArrowDown' ? 1 : sug.length - 1)) % sug.length); return; }
     if (sug.length && (e.key === 'Enter' || e.key === 'Tab')) { e.preventDefault(); accept(sug[Math.min(sugIdx, sug.length - 1)]); return; }
+    if (sug.length && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setHid(text.slice(0, caret)); return; }   // Esc puts the suggestions away first: the text stays
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
     else if (e.key === 'Escape') { e.stopPropagation(); if (onDone) onDone(); }
   };
@@ -2648,7 +2683,7 @@ function TaskDetail({ id, close }) {
   const tRef = useRef(null), dRef = useRef(null), cRef = useRef(null);
   const grow = el => { if (el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; } };
   useLayoutEffect(() => { grow(tRef.current); grow(dRef.current); grow(cRef.current); });
-  useEffect(() => { if (edit) { const el = edit === 'desc' ? dRef.current : tRef.current; if (el) { el.focus(); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) { /* ignore */ } } } }, [edit]);
+  useLayoutEffect(() => { if (edit) { const el = edit === 'desc' ? dRef.current : tRef.current; if (el) { el.focus(); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (e) { /* ignore */ } } } }, [edit]);
   useEffect(() => { if (!t) close(); }, [!t]);
   if (!t) return null;
   const p = projOf(t.projectId), sec = t.sectionId && S.sections.get(t.sectionId), par = t.parentId && S.tasks.get(t.parentId), kids = kidsOf(id), head = isHeading(t);
@@ -2833,7 +2868,7 @@ function FormDialog({ f, close }) {
 
 function SearchModal({ close }) {
   const [q, setQ] = useState(''), [idx, setIdx] = useState(0), ref = useRef(null), I = ix();
-  useEffect(() => { if (ref.current) ref.current.focus(); }, []);
+  useLayoutEffect(() => { if (ref.current) ref.current.focus(); }, []);   // before it is drawn: keys typed right after "/" never go lost
   const f = q.trim().toLowerCase(), items = [];
   const navs = [['Inbox', 'inbox', 'inbox'], ['Today', 'today', 'cal'], ['Upcoming', 'upcoming', 'upcoming'], ['Matrix', 'matrix', 'matrix'], ['Filters & Labels', 'filters-labels', 'filters'], ['Closed', 'completed', 'done']];
   if (!f) {
@@ -3019,7 +3054,8 @@ function App() {
     setPops(p => [...p, { id: uid(), rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }, render: renderFn, opts: opts || {} }]);
   };
   // key: the task a message with an Undo is about. A newer message about the same task replaces the older one, so two Undo buttons for one task are never on the screen.
-  UI.toast = (msg, fn, label, key) => { const id = uid(), step = ++KB.step; setToasts(t => [...(key ? t.filter(x => x.key !== key) : t).slice(-2), { id, msg, fn, label, key, step }]); setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), fn ? 7000 : 4500); };
+  // step: when the step behind the message was made. For a choice that faded out first that is the moment of the choice (KB.as), not of the message.
+  UI.toast = (msg, fn, label, key) => { const id = uid(), step = KB.as || ++KB.step; setToasts(t => [...(key ? t.filter(x => x.key !== key) : t).slice(-2), { id, msg, fn, label, key, step }]); setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), fn ? 7000 : 4500); };
   UI.openTask = id => setDetail(id); UI.quickAdd = d => setQa(d || {}); UI.confirm = o => setDlg(o); UI.form = f => setForm(f); UI.notNeeded = (id, then) => { nnThen.current = then || null; setNn(id); };
   UI.settings = sec => setPrefs(sec || 'general'); UI.search = () => setFind(true); UI.closeSide = () => setDrawer(false);
   const toggleSide = () => { if (isPhone()) setDrawer(d => !d); else setSideOpen(o => { ls.set('side', !o); return !o; }); };
@@ -3028,6 +3064,9 @@ function App() {
     let gAt = 0, zUndid = false;
     const onKey = e => {
       const s = live.current;
+      // A key that belongs to text being composed with an input method (Japanese) is the input method's own: the Esc
+      // that cancels the composition closes nothing here, and no shortcut runs on such a key.
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         if (e.repeat) return;                                                                // a held Esc closes one layer, not everything under it
         if (s.pops.length) setPops(p => p.slice(0, -1)); else if (s.dlg) setDlg(null); else if (s.nn) setNn(null); else if (s.form) setForm(null); else if (s.find) setFind(false);
@@ -3049,12 +3088,13 @@ function App() {
         // his back. Not under a card or a question that is open, and not while a choice is still fading out (its message
         // is not there yet, and the one before it is not what he means).
         // A held Ctrl+Z takes back one step: where its press was an Undo the repeats do nothing more (and eat no text).
+        // Outside a text field there is no text of its own to take back: the browser must not reach into a field that
+        // does not hold the keyboard and empty it.
         if (e.repeat) { if (zUndid) e.preventDefault(); return; }
         zUndid = false;
-        if (s.pops.length || s.dlg || s.nn || s.form) return;
-        if (KB.fading) { if (!typing) e.preventDefault(); return; }
-        const b = [...document.querySelectorAll('.toast button[data-undo]')].pop();
+        const b = s.pops.length || s.dlg || s.nn || s.form || KB.fading ? null : [...document.querySelectorAll('.toast button[data-undo]')].pop();
         if (b && +b.dataset.step > KB.typed) { e.preventDefault(); zUndid = true; b.click(); }
+        else if (!typing) e.preventDefault();
         return;
       }
       if (typing || e.metaKey || e.ctrlKey || e.altKey || s.qa || s.find || s.prefs || s.dlg || s.form || s.nn || s.pops.length) return;

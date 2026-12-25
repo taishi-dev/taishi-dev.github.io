@@ -311,7 +311,9 @@ button.sync:hover{background:var(--side-hover)}
 .pop.low .cc-h{order:99;top:auto;bottom:0;border-top:1px solid var(--line-2)}
 .cc-t{height:26px;line-height:26px;flex:none;padding:0 8px;font-size:12px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cc-note{padding:0 8px 6px;font-size:12px;line-height:16px;color:var(--fg)}
-.cc>.mi{height:36px;min-height:36px;flex:none;font-weight:600;touch-action:manipulation}
+.cc>.mi{height:36px;min-height:36px;flex:none;font-weight:600;touch-action:manipulation;position:relative}
+/* a line takes taps up to the card's left edge: the circle's tap ring reaches 2px further left than the line is drawn */
+.cc>.mi::before{content:"";position:absolute;left:-4px;top:0;bottom:0;width:4px}
 .cc>.mi:focus-visible{background:var(--bg-hover);outline:2px solid var(--p3);outline-offset:-2px}
 .cc>.mi.cc-more{font-weight:400;color:var(--fg-2)}
 .cc-why{padding:8px 8px 6px}
