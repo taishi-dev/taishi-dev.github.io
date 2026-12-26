@@ -9,6 +9,7 @@
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
 <meta name="description" content="GSD list: a private to-do list with an Eisenhower matrix.">
+<meta name="gsd-version" content="1e43502e5a01">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://wwzrgrxdhcjkrobkrxip.supabase.co wss://wwzrgrxdhcjkrobkrxip.supabase.co; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -314,6 +315,8 @@ button.sync:hover{background:var(--side-hover)}
 .cc>.mi{height:36px;min-height:36px;flex:none;font-weight:600;touch-action:manipulation;position:relative}
 /* a line takes taps up to the card's left edge: the circle's tap ring reaches 2px further left than the line is drawn */
 .cc>.mi::before{content:"";position:absolute;left:-4px;top:0;bottom:0;width:4px}
+/* the head covers that strip too: a line that has scrolled under the head takes no tap beside it */
+.cc-h::before{content:"";position:absolute;left:-4px;top:0;bottom:0;width:4px}
 .cc>.mi:focus-visible{background:var(--bg-hover);outline:2px solid var(--p3);outline-offset:-2px}
 .cc>.mi.cc-more{font-weight:400;color:var(--fg-2)}
 .cc-why{padding:8px 8px 6px}

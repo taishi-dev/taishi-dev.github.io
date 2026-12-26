@@ -651,6 +651,7 @@ const DateNL = (() => {
   ];
   const TAILS = { start: rx('\\s+(?:starting(?:\\s+on)?|from)\\s+'), until: rx('\\s+(?:until|ending(?:\\s+on)?|till)\\s+'), forN: rx('\\s+for\\s+(\\d{1,3})\\s+(day|week|month|year)s?' + B), sp: rx('\\s+(?:at\\s+)?') };
   const INTERVAL = { days: 1, weeks: 1, months: 1, years: 1 };
+  const MONTHLY = { months: 1, years: 1, monthday: 1, nthweekday: 1, yearday: 1 };   // rules whose own period is a month or a year
 
   function matches(sp, d) {
     const y = d.getFullYear(), mo = d.getMonth() + 1, dd = d.getDate(), L = dim(y, mo);
@@ -709,7 +710,7 @@ const DateNL = (() => {
       let mm, t, d; const j0 = j;
       if ((mm = at(TAILS.start, s, j)) && (d = pDate(s, TAILS.start.lastIndex, { ...o, loose: true }))) { sp.start = d.date; j = d.end; continue; }
       if ((mm = at(TAILS.until, s, j))) { const k = TAILS.until.lastIndex; if ((d = pDate(s, k, { ...o, loose: true }))) { end = { k, date: d.date }; j = d.end; ends.push([j0, j]); continue; } }
-      if ((mm = at(TAILS.forN, s, j))) { end = { n: +mm[1], u: mm[2].toLowerCase() }; j = TAILS.forN.lastIndex; ends.push([j0, j]); continue; }
+      if ((mm = at(TAILS.forN, s, j))) { end = { n: +mm[1], u: mm[2].toLowerCase(), from: sp.start || o.today }; j = TAILS.forN.lastIndex; ends.push([j0, j]); continue; }
       if ((mm = at(TAILS.sp, s, j))) {
         const k = TAILS.sp.lastIndex - (/at\s+$/i.test(mm[0]) ? mm[0].replace(/^\s+/, '').length : 0);
         if ((t = pTime(s, k, true))) { time = t.time; j = t.end; continue; }
@@ -719,11 +720,24 @@ const DateNL = (() => {
     // The end is worked out last, from the first date of the series, whatever the order of the words ("for 5 days from
     // dec 1"). A length counts the days it names: "every day for 3 days" is three times, its end is the third day. An end
     // typed as a weekday or a day without a year that would lie before the first date is the one after it ("starting
-    // monday until friday" is the Friday of that week).
+    // monday until friday" is the Friday of that week): only while it is typed. A wording that was kept with such an end
+    // (from before ends were written out as dates, or written by a session) is read as it stands: on a later day its
+    // start may read as next year's, and the end must not follow it there. A kept length ("for 3 days") likewise reads as
+    // it always did, counted from the start that stood before it or from the day of reading: the rules for a typed
+    // length are for typing alone.
     if (end) {
       delete sp.until; const b = first(sp, sp.start || o.today);   // the first date of the series: from its start when one is given, also one that has passed
-      if (end.u) sp.until = add(end.u === 'day' ? add(b, end.n) : end.u === 'week' ? add(b, 7 * end.n) : end.u === 'month' ? addMonths(b, end.n) : addMonths(b, 12 * end.n), -1);
-      else { const d = end.date < b ? pDate(s, end.k, { ...o, today: b, loose: true }) : null; sp.until = d && d.date >= b ? d.date : end.date; }
+      if (end.u && o.stored) sp.until = end.u === 'day' ? add(end.from, end.n) : end.u === 'week' ? add(end.from, 7 * end.n) : end.u === 'month' ? addMonths(end.from, end.n) : addMonths(end.from, 12 * end.n);
+      else if (end.u) {
+        sp.until = add(end.u === 'day' ? add(b, end.n) : end.u === 'week' ? add(b, 7 * end.n) : end.u === 'month' ? addMonths(b, end.n) : addMonths(b, 12 * end.n), -1);
+        // Months and years on a monthly or yearly rule count the months: the dates of such a rule do not keep the day of
+        // the first one (the 31st becomes the 28th and stays there, the first Monday moves), so the first date that lies
+        // in a month beyond the length ends the series, also when it comes before the same day that much later.
+        const mo = (end.u === 'month' ? 1 : end.u === 'year' ? 12 : 0) * end.n, mi = x => { const d = un(x); return d.getFullYear() * 12 + d.getMonth(); };
+        if (mo && mo <= 1200 && MONTHLY[sp.kind]) {
+          for (let d = b, g = 0; d && g < 1300; g++) { d = INTERVAL[sp.kind] ? step(sp, d) : seek(sp, d, false); if (d && mi(d) - mi(b) >= mo) { if (add(d, -1) < sp.until) sp.until = add(d, -1); break; } }
+        }
+      } else { const d = !o.stored && end.date < b ? pDate(s, end.k, { ...o, today: b, loose: true }) : null; sp.until = d && d.date >= b ? d.date : end.date; }
     }
     // The wording is kept with the task and read again on every later day. An end typed in words that depend on the day
     // ("until friday", "for 3 days", "until nov 10" without a year) would move along with the days and never come: in
@@ -764,7 +778,7 @@ const DateNL = (() => {
     return r;
   }
 
-  const opts = o => ({ today: (o && o.today) || fmt(new Date()), dmy: !!(o && o.dmy), loose: !!(o && o.loose) });
+  const opts = o => ({ today: (o && o.today) || fmt(new Date()), dmy: !!(o && o.dmy), loose: !!(o && o.loose), stored: !!(o && o.stored) });
   const startOK = (s, i) => i === 0 || !isAN(s[i]) || !/[a-z0-9@#/.\-_]/i.test(s[i - 1]);
   const endOK = (s, e) => e >= s.length || !isAN(s[e - 1]) || !isAN(s[e]);
   const clean = r => ({ date: r.date, time: r.time || null, recur: r.recur || null, string: r.recur ? r.string : '', duration: r.duration || null });
@@ -791,8 +805,8 @@ const DateNL = (() => {
     }
     return out;
   }
-  /** Recurrence spec for a stored due string such as "every day" or "毎年4月10日". */
-  function spec(str, o) { const v = parse(str, o); return v && v.recur ? v.recur : null; }
+  /** Recurrence spec for a stored due string such as "every day" or "毎年4月10日". The wording is read as it stands: nothing in it is moved (see pRecur). */
+  function spec(str, o) { const v = parse(str, { ...o, stored: true }); return v && v.recur ? v.recur : null; }
 
   return { parse, scan, spec, first, next, add, fmt, un, addMonths };
 })();
@@ -963,14 +977,36 @@ const closedWith = t => (t && t.checked && t.completedAt ? descendants(t.id).fil
     their own since that step. A sub-task that was given its own outcome or reason afterwards is its own matter, and
     stays so when the task's outcome later happens to match it again (ownTurn). The task's own reason may have been
     reworded since ("Change the reason…" changes only the task): its sub-tasks still follow it. */
-const TURN = /^(Changed to (done|not needed)|(Reason|Result)(: | removed))/;
-/** Whether a sub-task's outcome or reason was changed on its own since the close it shares with the task: its history
-    then has a line about that change which the task's history has no twin of (a change that took it along wrote one
-    line in each, at the same moment). */
-const ownTurn = (k, t) => { const T = Date.parse(t.completedAt) - 1000, at = x => logLines(x).filter(e => Date.parse(e.at) >= T && TURN.test(e.text)).map(e => Date.parse(e.at)), theirs = at(t); return at(k).some(a => !theirs.some(b => Math.abs(a - b) < 1000)); };
+const TURN = /^(Changed to (done|not needed)|(Reason|Result)(: | removed))/, UNDONE = /^Change undone/;
+/** Whether a sub-task's outcome or reason was changed on its own since the close it shares with the task. Its history
+    then has a line about that change which the task's history has no twin of (a change that took it along wrote a line
+    in each at the same moment). A change that was undone again ("Change undone") is no change. A reason that only
+    differs from the task's is no sign of an own change: a session closes each sub-task with its own reason, in its own
+    words. Words that were written without a line are not lost when the task's change replaces them (keepClose). */
+const ownTurn = (k, t) => {
+  const T = Date.parse(t.completedAt) - 1000, since = x => logLines(x).filter(e => Date.parse(e.at) >= T && (TURN.test(e.text) || UNDONE.test(e.text))), theirs = since(t).map(e => Date.parse(e.at));
+  let own = 0;
+  for (const e of since(k)) {
+    const at = Date.parse(e.at);
+    if (theirs.some(b => Math.abs(at - b) < 1000)) continue;
+    own = UNDONE.test(e.text) ? Math.max(0, own - 1) : own + 1;
+  }
+  return own > 0;
+};
 const turnedWith = t => closedWith(t).filter(k => closedAs(k) === closedAs(t) && !ownTurn(k, t));
 const sameDue = (a, b) => !!a && !!b && (a.date || null) === (b.date || null) && (a.time || null) === (b.time || null) && (a.string || '') === (b.string || '') && !!a.recurring === !!b.recurring;
 const OPENED = { checked: false, completedAt: null, closedAs: null, closedWhy: null, closedBy: null };
+/** The history keeps what a close was, before its fields change (another outcome, another reason) or go (a reopening).
+    A task closed outside the app (by a Claude session, or before the app wrote such lines) has no line for its close:
+    it gets one now. It says what is still known of that close (closingLine): after an earlier change that is less than
+    today's fields say. And the words of its reason or result are kept when no line holds them (they were written
+    without one): the fields are about to lose them. */
+const keepClose = k => {
+  const cl = closingLine(k), w = closedWhy(k), add = {};
+  if (cl) add[logKey()] = cl;
+  if (w && !logKnows(k, w, cl)) add[logKey()] = { at: nowIso(), by: 'app', text: 'Before this change: ' + closeNote(closedAs(k), w) };
+  if (Object.keys(add).length) patch('tasks', k.id, { log: { ...(k.log || {}), ...add } });
+};
 const isOverdue = (t, today) => !!(t.due && t.due.date && (t.due.date < today));
 const activeCount = pid => (ix().byProj.get(pid) || []).filter(t => !t.checked).length;
 
@@ -1030,20 +1066,16 @@ const A = {
     as = as === 'notneeded' ? 'notneeded' : 'done'; why = String(why || '').trim() || null;
     const stands = k => { const c = S.tasks.get(k); return !!c && !!c.checked && closedAs(c) === as && (c.closedWhy || null) === why; };   // still as this step left it
     if (t.checked) {
-      // The history keeps what the close itself was. A task closed outside the app (by a Claude session, or before the
-      // app wrote such lines) has no line for it: it gets one now, before the fields change again. It says what is still
-      // known of that close (closingLine): after an earlier change that is less than today's fields say.
-      const say = k => { const cl = closingLine(k); if (cl) patch('tasks', k.id, { log: { ...(k.log || {}), [logKey()]: cl } }); };
       if (t.closedAs === as) {                      // same outcome: only the line changes
         const old = t.closedWhy || null; if (why === (closedWhy(t) || null)) return;
-        say(t); A.updateTask(id, { closedWhy: why });
-        UI.toast(as === 'notneeded' ? 'Reason saved' : 'Saved', () => { if (stands(id)) A.updateTask(id, { closedWhy: old }); }, null, id);
+        keepClose(t); A.updateTask(id, { closedWhy: why });
+        UI.toast(as === 'notneeded' ? 'Reason saved' : 'Saved', () => { if (stands(id)) A.updateTask(id, { closedWhy: old }, 'Change undone'); }, null, id);
         return;
       }
       const same = [t, ...turnedWith(t)], n = same.length, to = as === 'notneeded' ? 'not needed' : 'done';
       const before = same.map(k => ({ id: k.id, closedAs: closedAs(k), closedWhy: k.closedWhy || null, closedBy: k.closedBy || 'you' }));
-      same.forEach(k => { say(k); A.updateTask(k.id, { closedAs: as, closedWhy: why, closedBy: 'you' }); });
-      UI.toast(n > 1 ? n + ' tasks changed to ' + to : 'Changed to ' + to, () => before.forEach(b => { if (stands(b.id)) A.updateTask(b.id, { closedAs: b.closedAs, closedWhy: b.closedWhy, closedBy: b.closedBy }); }), null, id);
+      same.forEach(k => { keepClose(k); A.updateTask(k.id, { closedAs: as, closedWhy: why, closedBy: 'you' }); });
+      UI.toast(n > 1 ? n + ' tasks changed to ' + to : 'Changed to ' + to, () => before.forEach(b => { if (stands(b.id)) A.updateTask(b.id, { closedAs: b.closedAs, closedWhy: b.closedWhy, closedBy: b.closedBy }, 'Change undone'); }), null, id);
       return;
     }
     const all = [t, ...descendants(id).filter(k => !k.checked)], n = all.length;
@@ -1053,13 +1085,14 @@ const A = {
       // Undo reopens only what this step closed and nobody touched since: a sub-task that got another outcome or its own reason afterwards stays closed
       () => all.forEach(k => { const c = S.tasks.get(k.id); if (stands(k.id) && c.completedAt === f.completedAt) A.updateTask(k.id, OPENED); }), null, id);
   },
-  /** Reopens a closed task, and with it the sub-tasks that were closed in the same step.
+  /** Reopens a closed task, and with it the sub-tasks that were closed in the same step. What each close was stays in
+      the history (keepClose): the fields that said it are emptied.
       say: show a message with an Undo that gives each of them its outcome, its reason and its closing time back. */
   reopenTask(id, say) {
     const t = S.tasks.get(id); if (!t || !t.checked) return;
     const all = [t, ...closedWith(t)];
     const was = all.map(k => [k.id, { checked: true, completedAt: k.completedAt || null, closedAs: closedAs(k), closedWhy: k.closedWhy || null, closedBy: k.closedBy || null }]);
-    all.forEach(k => A.updateTask(k.id, OPENED));
+    all.forEach(k => { keepClose(k); A.updateTask(k.id, OPENED); });
     if (say) UI.toast(all.length > 1 ? all.length + ' tasks reopened' : 'Reopened',
       () => was.forEach(([k, f]) => { const c = S.tasks.get(k); if (c && !c.checked) A.updateTask(k, f, 'Reopening undone'); }), null, id);
   },
@@ -1404,19 +1437,29 @@ const byWhen = (a, b) => ((Date.parse(a.at) || 0) - (Date.parse(b.at) || 0)) || 
 const logLines = t => Object.entries((t && t.log) || {}).filter(([, e]) => e && e.at && e.text).map(([k, e]) => ({ k, ...e })).sort(byWhen);
 // A session may word its own closing line freely ("Finished: sent it", "done", "Marked as done"): any of these is taken.
 const CLOSING = /^(completed?\b|done\b|finished\b|closed\b|closing\b|not needed|marked (as )?(done|completed?|not needed)|task (completed?|done|closed|finished))/i, ROUND = /^(completed this round|done this round|done this time|skipped this time|not needed this time)/i;
-/** Whether the history already holds the line for the close a task is in now. It is the last closing line that no
-    "Reopened" took back, written at the closing time or after it. A line about one round of a repeating task is not it, a
-    line from before the task was reopened is not it, a line from long before the closing time belongs to an earlier close
-    (the task was reopened without a line), and a later "Changed to ..." is not it either. An open task needs none. */
+/** Whether a task's history states these words (a reason or a result), whatever the letter case, in a line where such
+    words stand: a closing line, a line about a change of the outcome or the reason, or a line that kept them before a
+    change. The line must state exactly them, behind its colon ("Not needed: Too late", "Reason: Too late"): words that
+    only share letters with a line ("ok" in "the book was taken"), or that stand in a sentence that says something else,
+    are not known. "Added" or "Date moved" hold no reason at all. also: a line that is about to be written. */
+const KEEPS = /^(Changed to (done|not needed)|(Reason|Result): |Before this change: )/;
+const saidIn = e => { const m = /^[^:]*:\s*([\s\S]*)$/.exec(String(e.text).replace(/^Before this change: /, '')); return m ? noDot(m[1].trim()).toLowerCase() : null; };   // also a reason of several lines
+const logKnows = (t, w, also) => { const n = noDot(String(w).trim()).toLowerCase(); return !n || [...logLines(t), ...(also ? [also] : [])].some(e => (KEEPS.test(e.text) || (CLOSING.test(e.text) && !ROUND.test(e.text))) && saidIn(e) === n); };
+/** Whether the history already holds the line for the close a task is in now. It is a closing line that no "Reopened"
+    took back, written around the closing time: from two minutes before it (a session's own clock) to five minutes after
+    it (a session that writes its line in a second step). A line about one round of a repeating task is not it, a line
+    from before the task was reopened is not it, a line from long before the closing time belongs to an earlier close
+    (the task was reopened without a line), a note written later that happens to begin with "Done" is a note, and a
+    later "Changed to ..." is not it either. An open task needs none. */
 function closingSaid(t) {
   if (!(t && t.checked && t.completedAt)) return true;
-  let cur = null, held = null;
+  const T = Date.parse(t.completedAt); let cur = null, held = null;
   for (const e of logLines(t)) {
     if (/^Reopening undone/.test(e.text)) { cur = held; held = null; }
     else if (/^Reopened/.test(e.text)) { held = cur; cur = null; }
-    else if (CLOSING.test(e.text) && !ROUND.test(e.text)) cur = e;
+    else if (CLOSING.test(e.text) && !ROUND.test(e.text)) { const at = Date.parse(e.at); if (at >= T - 120000 && at <= T + 300000) cur = e; }
   }
-  return !!cur && Date.parse(cur.at) >= Date.parse(t.completedAt) - 120000;
+  return !!cur;
 }
 /** The line for the close a task is in now, when its history holds none (it was closed elsewhere, or long ago): built
     from its outcome fields. When the outcome or the reason was changed after that close, today's fields are no longer
@@ -1427,7 +1470,13 @@ function closingLine(t) {
   const T = Date.parse(t.completedAt), since = logLines(t).filter(e => Date.parse(e.at) >= T - 1000);
   const turn = since.find(e => /^Changed to (done|not needed)/.test(e.text)), edited = since.some(e => /^(Reason|Result)(: | removed)/.test(e.text));
   const as = turn ? (/^Changed to not needed/.test(turn.text) ? 'done' : 'notneeded') : closedAs(t);
-  return { at: t.completedAt, by: turn ? 'app' : t.closedBy === 'claude' ? 'claude' : t.closedBy === 'you' ? 'you' : 'app', text: closeNote(as, turn || edited ? '' : closedWhy(t)) };
+  const cl = { at: t.completedAt, by: turn ? 'app' : t.closedBy === 'claude' ? 'claude' : t.closedBy === 'you' ? 'you' : 'app', text: closeNote(as, turn || edited ? '' : closedWhy(t)) };
+  // The history may hold this very line already: stored at an earlier change or reopening, and hidden from closingSaid by
+  // a "Reopened" line that is dated after it (a session closed the task again and gave the close an earlier time). Then it
+  // is said: it is neither shown nor stored a second time. That also goes for a stored line of this very moment that says
+  // the same and more ("Completed: Paid" where the line built after a change is a bare "Completed"). A line with the same
+  // words from another time belongs to another close and hides nothing.
+  return logLines(t).some(e => Date.parse(e.at) === T && (e.text === cl.text || String(e.text).indexOf(cl.text + ': ') === 0)) ? null : cl;
 }
 /** Everything that happened to a task, oldest first: log entries, notes (comments), and what the dates imply. */
 function timelineOf(t) {
@@ -1615,7 +1664,7 @@ function toggleShut(key) { if (SHUT.has(key)) SHUT.delete(key); else SHUT.add(ke
     typing: Ctrl+Z asks them whether anything was typed since the step behind the newest message was made. KB.fading
     counts the choices that are still fading out and are not saved yet; KB.as is the count at the moment such a choice
     was made, for the message that comes when it is saved. KB.pt is where the pointer or the finger last let go. */
-const KB = { key: false, down: new Map(), step: 0, typed: 0, fading: 0, as: 0, pt: null };
+const KB = { key: false, down: new Map(), step: 0, typed: 0, fading: 0, as: 0, pt: null, going: new Set() };   // going: the tasks whose close is chosen and not saved yet (their rows fade)
 /** Whether an element takes typed text: a text field, not a checkbox, a button or a select. */
 const isText = t => { const tag = t && t.tagName; return !!t && (tag === 'TEXTAREA' || !!t.isContentEditable || (tag === 'INPUT' && !/^(checkbox|radio|button|submit|reset|range|color|file|image)$/i.test(t.type || ''))); };
 /** A key that is held down repeats. In this app a repeat never acts: a held Enter presses nothing and sends nothing
@@ -1731,12 +1780,16 @@ const WhyLine = ({ t }) => (closedWhy(t) ? html`<div class="t-desc t-why">${(clo
 function CloseChoice({ t, close, run, kb }) {
   const was = useRef(!!(t && t.checked)), ref = useRef(null), keys = useRef(null), box = useRef(false), gone = !t || !!t.checked !== was.current;
   const home = () => setTimeout(() => kbHome(kb), 0);
-  useEffect(() => { if (gone) close(); }, [gone]);
   // What the card offers (its lines and what else the choice does) is fixed when it opens. When the task changes under
   // it (another device, a Claude session) so that it would offer something else, or its lines would move away from under
-  // the finger, it closes and says so: a second tap on the same spot never saves what the first tap did not show.
-  const offer = useRef(null), moved = useRef(false), picked = useRef(false);
-  useEffect(() => { if (moved.current) { moved.current = false; close(); UI.toast('This task changed while its card was open. Nothing was saved: tap its circle again.'); } });
+  // the finger, it closes and says so: a second tap on the same spot never saves what the first tap did not show. The
+  // same when the task was closed, reopened or deleted elsewhere meanwhile (gone), but not after his own choice.
+  // The message says what happened. It tells him to tap the circle again only when that circle is still there: when the
+  // row has left the list, the next task's circle lies at that spot. (picked is a safety net: his own pick takes the
+  // card away in the same moment, so it never draws itself as gone after it.)
+  const offer = useRef(null), moved = useRef(false), picked = useRef(false), OPEN = ' while its card was open. Nothing was saved';
+  useEffect(() => { if (gone) { close(); if (!picked.current) UI.toast('This task was ' + (!t ? 'deleted' : t.checked ? 'closed' : 'reopened') + ' elsewhere' + OPEN + '.'); } }, [gone]);
+  useEffect(() => { if (moved.current) { moved.current = false; close(); UI.toast('This task changed' + OPEN + (kb && kb.el && kb.el.isConnected && kb.el.dataset.id === kb.id ? ': tap its circle again.' : '.')); } });
   useLayoutEffect(() => {
     const b = ref.current && ref.current.querySelector('button'); if (b) b.focus({ preventScroll: true });
     const h = e => { if (keys.current) keys.current(e); };
@@ -1822,7 +1875,10 @@ function askClose(e, t, run) {
   const el = e.currentTarget;
   // A key press on a circle that was scrolled out of sight (it kept the keyboard while the list moved): the circle is
   // brought back into sight first, so that the card opens where it can be seen and never above the window.
-  if (!(e.detail > 0)) { const v = el.getBoundingClientRect(), h = document.elementFromPoint((v.left + v.right) / 2, (v.top + v.bottom) / 2); if (!h || !el.contains(h)) el.scrollIntoView({ block: 'center' }); }
+  if (!(e.detail > 0)) {
+    const v = el.getBoundingClientRect(), h = document.elementsFromPoint((v.left + v.right) / 2, (v.top + v.bottom) / 2).find(n => !n.closest('.toastbox'));   // a message that lies over the circle does not put it out of sight
+    if (!h || !el.contains(h)) el.scrollIntoView({ block: 'center' });
+  }
   const r = el.getBoundingClientRect(), x = (r.left + r.right) / 2;
   // At the edge of the screen a browser may report a tap at the middle of the circle instead of where the finger was:
   // the card is laid on the finger, so that the second tap on the same spot finds its first line.
@@ -1849,11 +1905,19 @@ function kbHome(kb) {
   const next = same && (seen(same) || !near) ? same : near || same;                        // the list is not thrown to another day to follow the task
   if (next) next.focus();
 }
+/** Whether a close that was chosen and is not saved yet (its row fades) is about to change this task: its own, the close
+    of a task above it (that takes its open sub-tasks along), or the close of one of its sub-tasks (that changes what its
+    card says). A card opened now would be out of date within a moment. */
+const kinGoing = t => {
+  if (!KB.going.size) return false;
+  for (let p = t, n = 0; p && n < 40; p = p.parentId && S.tasks.get(p.parentId), n++) if (KB.going.has(p.id)) return true;
+  return descendants(t.id).some(k => KB.going.has(k.id));
+};
 function useComplete(t) {
   const [going, setGoing] = useState(false);
   // The choice is made now and saved after the fade: what he types in between comes after it (see Ctrl+Z).
-  const fade = fn => { setGoing(true); KB.fading++; const s0 = ++KB.step; setTimeout(() => { KB.fading--; KB.as = s0; try { fn(); } finally { KB.as = 0; } setGoing(false); }, 240); };
-  return [going, e => { if (!going) askClose(e, t, fade); }];
+  const fade = fn => { setGoing(true); KB.fading++; KB.going.add(t.id); const s0 = ++KB.step; setTimeout(() => { KB.fading--; KB.as = s0; try { fn(); } finally { KB.as = 0; KB.going.delete(t.id); setGoing(false); } }, 240); };
+  return [going, e => { if (!going && !kinGoing(t)) askClose(e, t, fade); }];
 }
 
 function Meta({ t, showProj, showQ, noDate }) {
@@ -2103,7 +2167,7 @@ function TaskEditor({ task, defaults, big, keepOpen, onDone }) {
   const [deadline, setDeadline] = useState(task ? task.deadline || null : null);
   const [where, setWhere] = useState({ projectId: src.projectId || 'inbox', sectionId: src.sectionId || null, parentId: src.parentId || null });
   const [ignored, setIgnored] = useState(() => new Set(task ? parseQuick(task.content || '', { projectId: task.projectId }).toks.map(t => t.text) : []));
-  const [caret, setCaret] = useState(0), [sugIdx, setSugIdx] = useState(0), [hid, setHid] = useState(null);   // hid: the text before the cursor at which Esc put the suggestions away
+  const [caret, setCaret] = useState(0), [sugIdx, setSugIdx] = useState(0), [hid, setHid] = useState(null);   // hid: the text at which Esc put the suggestions away; they stay away until the text changes, wherever the cursor goes
   const ta = useRef(null), da = useRef(null);
   const p = parseQuick(text, { ignored, projectId: where.projectId });
   const eDue = p.due !== undefined ? p.due : due, ePrio = p.priority || prio, eLabels = [...new Set([...labels, ...p.labels])], eDeadline = p.deadline || deadline;
@@ -2129,10 +2193,10 @@ function TaskEditor({ task, defaults, big, keepOpen, onDone }) {
     const id = A.addTask({ ...fields, projectId: eWhere.projectId, sectionId: eWhere.sectionId, parentId: eWhere.parentId });
     if (d0.quadrant) setQuadrant(id, d0.quadrant); else queueClassify(id);
     if (big) UI.toast('Task added to ' + projName(eWhere.projectId), () => UI.openTask(id), 'Open');
-    if (keepOpen) { setText(''); setDesc(''); setIgnored(new Set()); setLabels(d0.labels || []); setPrio(d0.priority || 4); setDue(d0.due || null); setDeadline(null); if (ta.current) ta.current.focus(); }
+    if (keepOpen) { setText(''); setHid(null); setDesc(''); setIgnored(new Set()); setLabels(d0.labels || []); setPrio(d0.priority || 4); setDue(d0.due || null); setDeadline(null); if (ta.current) ta.current.focus(); }
     else if (onDone) onDone(id);
   };
-  const sm = hid === text.slice(0, caret) ? null : /(?:^|\s)([#@])([^\s#@]*)$/.exec(text.slice(0, caret)); let sug = [];
+  const sm = hid === text ? null : /(?:^|\s)([#@])([^\s#@]*)$/.exec(text.slice(0, caret)); let sug = [];
   if (sm) {
     const f = sm[2].toLowerCase();
     sug = sm[1] === '#' ? [projOf('inbox'), ...ix().projects].filter(x => x.name.toLowerCase().includes(f)).map(x => ({ label: x.name, ins: '#' + x.name, p: x }))
@@ -2148,7 +2212,7 @@ function TaskEditor({ task, defaults, big, keepOpen, onDone }) {
     if (e.isComposing || e.keyCode === 229) return;
     if (sug.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); setSugIdx(i => (i + (e.key === 'ArrowDown' ? 1 : sug.length - 1)) % sug.length); return; }
     if (sug.length && (e.key === 'Enter' || e.key === 'Tab')) { e.preventDefault(); accept(sug[Math.min(sugIdx, sug.length - 1)]); return; }
-    if (sug.length && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setHid(text.slice(0, caret)); return; }   // Esc puts the suggestions away first: the text stays
+    if (sug.length && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setHid(text); return; }   // Esc puts the suggestions away first: the text stays
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
     else if (e.key === 'Escape') { e.stopPropagation(); if (onDone) onDone(); }
   };
@@ -2161,7 +2225,7 @@ function TaskEditor({ task, defaults, big, keepOpen, onDone }) {
       <div class="hlwrap"><div class="back" aria-hidden="true">${segs}</div>
         <textarea ref=${ta} id=${big ? 'qa-name' : null} rows="1" value=${text} aria-label="Task name" data-enter="send"
           placeholder=${task ? 'Task name' : 'Task name, e.g. Email Linh tomorrow 9am p1'}
-          onInput=${e => { setText(e.target.value); setCaret(e.target.selectionStart); }} onKeyDown=${onKey}
+          onInput=${e => { setText(e.target.value); setCaret(e.target.selectionStart); setHid(null); }} onKeyDown=${onKey}
           onKeyUp=${e => setCaret(e.target.selectionStart)} onClick=${e => setCaret(e.target.selectionStart)}></textarea></div>
       ${sug.length ? html`<div class="menu" style="border:1px solid var(--line);border-radius:8px;margin-top:6px;max-height:190px;overflow:auto">
         ${sug.slice(0, 8).map((s, i) => html`<button class=${cx('mi', i === Math.min(sugIdx, sug.length - 1) && 'act')} onMouseDown=${e => { e.preventDefault(); accept(s); }}>
@@ -2701,7 +2765,7 @@ function TaskDetail({ id, close }) {
     : e.rule === 'buy' ? 'Something to buy or book: always urgent and important by your rules.'
     : e.rule === 'habit' ? 'A repeating habit: it sits in "Do it later" by your rules.'
     : (e.reason ? e.reason.replace(/\.$/, '') + '. ' : '') + (e.tier === 0 ? 'Urgent: due today or overdue.' : e.tier === 1 ? 'Urgent by your rules, whatever the date.' : e.tier === 2 && e.start ? 'Urgent: time to start, so the deadline does not surprise you (start date ' + fmtDay(e.start, st, true) + ').' : e.tier === 2 ? (win === 1 ? 'Urgent: due tomorrow.' : 'Urgent: due within ' + win + ' days.') : e.mode === 'no' ? 'Marked not time-critical.' : e.n != null ? 'Not urgent yet: due in ' + e.n + ' days.' : 'Not urgent: no date.');
-  const [going, go2] = [false, e => askClose(e, t)];
+  const [going, go2] = [false, e => { if (!kinGoing(t)) askClose(e, t); }];
   const stat = statusOf(t), tl = head ? [] : timelineOf(t), stale = head ? 0 : storyStale(t);
   const cAs = closedAs(t), cWhy = closedWhy(t);
   const statMenu = ev => UI.pop(ev.currentTarget, c => html`<div class="menu">
@@ -2822,7 +2886,7 @@ function NotNeededDialog({ id, close, then }) {
   const t = S.tasks.get(id), edit = !!t && t.closedAs === 'notneeded' && t.checked, cur = edit ? closedWhy(t) : '';
   const c0 = CLOSE_REASONS.find(r => cur === r || cur.startsWith(r + ': ')) || '';
   const [chip, setChip] = useState(c0), [txt, setTxt] = useState(c0 ? cur.slice(c0.length + 2) : cur), [once, setOnce] = useState(true), [, again] = useState(0), ref = useFocus();
-  useEffect(() => { if (!t) close(); }, [!t]);
+  useEffect(() => { if (!t) { close(); UI.toast('This task was deleted elsewhere while this box was open. Nothing was saved.'); } }, [!t]);
   useEffect(() => () => { if (then) then(); }, []);      // the close step that opened this box gets the keyboard back when it closes
   if (!t) return null;
   const rec = !t.checked && !!nextDate(t), why = [chip, txt.trim()].filter(Boolean).join(': ');      // on its last date a repeating task closes like any other
@@ -2879,7 +2943,7 @@ function SearchModal({ close }) {
     navs.filter(n => hit(n[0])).forEach(([l, v, ic]) => items.push({ icon: html`<${Ic} n=${ic} s=${18}/>`, label: 'Go to ' + l, fn: () => go(v) }));
     I.projects.filter(p => hit(p.name)).forEach(p => items.push({ icon: html`<${Hash} color=${p.color} s=${18}/>`, label: p.name, right: 'Project', fn: () => go('project', p.id) }));
     labelList().filter(l => hit(l.name)).forEach(l => items.push({ icon: html`<${Ic} n="tag" s=${18}/>`, label: l.name, right: 'Label', fn: () => go('label', l.id) }));
-    const all = [...S.tasks.values()], seen = new Set(), add = t => { if (seen.has(t.id) || seen.size >= 40) return; seen.add(t.id); items.push({ icon: html`<${Chk} t=${t} onClick=${e => askClose(e, t)}/>`, label: titleOf(t), right: projName(t.projectId), done: t.checked, fn: () => UI.openTask(t.id) }); };
+    const all = [...S.tasks.values()], seen = new Set(), add = t => { if (seen.has(t.id) || seen.size >= 40) return; seen.add(t.id); items.push({ icon: html`<${Chk} t=${t} onClick=${e => { if (!kinGoing(t)) askClose(e, t); }}/>`, label: titleOf(t), right: projName(t.projectId), done: t.checked, fn: () => UI.openTask(t.id) }); };
     all.filter(t => !t.checked && hit(t.content)).forEach(add);
     all.filter(t => !t.checked && hit((t.content || '') + ' ' + (t.description || '') + ' ' + (t.labels || []).join(' ') + ' ' + (t.comments || []).map(c => c.content).join(' '))).forEach(add);
     all.filter(t => t.checked && hit(t.content)).forEach(add);
@@ -2930,6 +2994,55 @@ function AuthScreen() {
   return html`<div class="auth"><div class="auth-card"><div class="auth-logo"><${Logo}/><span>GSD list</span></div>${body}</div></div>`;
 }
 const standaloneMode = () => { try { return window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; } catch (e) { return false; } };
+/* The version this page was built as. The standalone app carries it in its page (tools/build.py writes it); the Claude page has none. */
+const APP_VERSION = (() => { const m = document.querySelector('meta[name="gsd-version"]'), v = m && m.getAttribute('content'); return v && /^[0-9a-f]{6,40}$/.test(v) ? v : ''; })();
+// busy: a check is running. ready: a newer version is on this device and starts with the next start of the app. wait: the
+// time limit of the running check. n: counts the checks and their ends, so that a late answer to an ended check does
+// nothing. at: when "ready" was said (the restart button takes no tap in its first second, see AccountSettings).
+const UPD = { busy: false, ready: false, wait: 0, n: 0, at: 0 };
+const updEnd = msg => { clearTimeout(UPD.wait); UPD.wait = 0; UPD.busy = false; UPD.n++; if (msg) UI.toast(msg, null, null, 'version'); emit(); };
+/** A newer version is on this device. The app never restarts by itself, also not when he asked for the newer version:
+    a restart takes whatever is being typed with it. It says so and offers the restart, here and in the settings. */
+const updReady = () => { UPD.ready = true; UPD.at = performance.now(); setTimeout(emit, 1050); updEnd(); UI.toast('A new version of GSD list is ready.', () => location.reload(), 'Reload', 'version'); };
+/** Looks for a newer version of the app and fetches it. The app does the same by itself each time it opens; this is for
+    "do I have the newest one?". Every check ends with a message and a free button: its time limit runs from his tap, so
+    a connection that takes a request and never answers ends there too. */
+function checkVersion() {
+  if (UPD.busy) return;
+  const my = ++UPD.n, mine = () => UPD.busy && UPD.n === my, sw = 'serviceWorker' in navigator ? navigator.serviceWorker : null;
+  const NOT_YET = 'The newer version is not ready yet. Close GSD list and open it again in a minute.', NO_CHECK = 'The version could not be checked. This needs a connection.';
+  let newer = false;                                                            // this check has read that a newer version is out
+  UPD.busy = true;
+  UPD.wait = setTimeout(() => { if (mine()) updEnd(newer ? NOT_YET : NO_CHECK); }, window.__YK_UPD_WAIT__ > 0 ? window.__YK_UPD_WAIT__ : 45000);
+  emit();
+  fetch('sw.js', { cache: 'no-store' }).then(r => r.ok ? r.text() : Promise.reject(new Error('status ' + r.status))).then(t => {
+    if (!mine()) return;                                                        // the time was up: a late answer says nothing
+    const m = /VERSION = '([0-9a-f]{6,40})'/.exec(t), v = m && m[1];
+    if (!v) throw new Error('no version');
+    if (v === APP_VERSION) { UPD.ready = false; updEnd('This is the newest version of GSD list.'); return; }
+    newer = true;
+    // The browser fetches the newer version (or goes on with a fetch that is under way).
+    return (sw ? sw.getRegistration() : Promise.resolve(null)).then(reg => reg ? reg.update().then(() => reg) : null).then(reg => {
+      if (!mine()) return;                                                      // ended meanwhile: the newer version took over (the listener at the start said so), or the time was up
+      const w = reg && (reg.installing || reg.waiting);
+      if (w) {
+        UI.toast('A newer version is loading.', null, null, 'version');
+        // Its fetch can fail (a file did not arrive). The listener belongs to this check alone: a worker also ends as
+        // "redundant" when a later version replaces it, long after this check.
+        w.addEventListener('statechange', () => { if (w.state === 'redundant' && mine()) updEnd('The newer version could not be loaded. Try again in a minute.'); });
+        return;
+      }
+      // Nothing is being fetched. The newer version is on the device when nothing keeps an older copy here (a restart
+      // reads the page from the server), or when its files are here completely: its cache holds the page. The cache's
+      // name alone tells nothing: a cache is there, empty, from the first moment of a fetch and stays after a failed
+      // one. Otherwise the browser was handed the older version file once more (right after a release two servers can
+      // disagree for a moment), and nothing newer is here yet.
+      if (!reg) { updReady(); return; }
+      const name = 'gsd-list-' + v;
+      return caches.has(name).then(has => has ? caches.open(name).then(c => c.match('index.html')) : null).then(hit => { if (mine()) { if (hit) updReady(); else updEnd(NOT_YET); } });
+    });
+  }).catch(() => { if (mine()) updEnd(NO_CHECK); });
+}
 function AccountSettings() {
   const n = GSD.status(), file = useRef(null), p = n.pending;
   const line = !n.online ? 'You are offline. ' + (p ? p + (p === 1 ? ' change is' : ' changes are') + ' kept on this device and will be sent when you are back online.' : 'You see the tasks saved on this device.')
@@ -2955,6 +3068,13 @@ function AccountSettings() {
     <p>A backup file holds every task, project, label and setting. Loading one adds or replaces items with the same id and never deletes anything.</p>
     <div class="row"><button class="btn sec" onClick=${save}>Save a backup file</button><button class="btn sec" onClick=${() => file.current && file.current.click()}>Load a backup file</button>
       <input ref=${file} type="file" accept="application/json,.json" style="display:none" aria-label="Backup file" onChange=${load}/></div>
+    ${APP_VERSION ? html`<h3>Version</h3>
+      <p id="set-version">This device runs version <b>${APP_VERSION}</b>. ${UPD.ready ? 'A newer one is ready: it starts when GSD list is restarted.' : 'GSD list looks for a newer one each time it opens.'}</p>
+      <div class="row">${UPD.ready
+        // The restart button comes where the check button was. In its first second it takes no tap: a second tap that
+        // was meant for "Check for a new version" must not restart the app.
+        ? html`<button key="restart" class="btn pri" disabled=${performance.now() - UPD.at < 1000} onClick=${() => { if (performance.now() - UPD.at >= 1000) location.reload(); }}>Restart GSD list</button>`
+        : html`<button key="check" class="btn sec" disabled=${UPD.busy} onClick=${checkVersion}>${UPD.busy ? html`<span class="spin"></span>` : null}Check for a new version</button>`}</div>` : null}
     ${standaloneMode() ? null : html`<h3>Install on this device</h3>
       <p>Android (Chrome): open the browser menu and choose "Add to Home screen" or "Install app". Computer (Chrome or Edge): use the install icon at the right end of the address bar. iPhone and iPad (Safari): Share, then "Add to Home Screen".</p>
       ${S.install ? html`<div class="row"><button class="btn pri" onClick=${installApp}>Install GSD list</button></div>` : null}`}`;
@@ -3094,7 +3214,7 @@ function App() {
         zUndid = false;
         const b = s.pops.length || s.dlg || s.nn || s.form || KB.fading ? null : [...document.querySelectorAll('.toast button[data-undo]')].pop();
         if (b && +b.dataset.step > KB.typed) { e.preventDefault(); zUndid = true; b.click(); }
-        else if (!typing) e.preventDefault();
+        else if (!isText(el)) e.preventDefault();                                           // a select or a checkbox that holds the keyboard is no text field either
         return;
       }
       if (typing || e.metaKey || e.ctrlKey || e.altKey || s.qa || s.find || s.prefs || s.dlg || s.form || s.nn || s.pops.length) return;
@@ -3186,7 +3306,7 @@ if (GSD) {
   if ('serviceWorker' in navigator && /^https:$|^http:$/.test(location.protocol) && window.GSD_CONFIG && window.GSD_CONFIG.sw !== false) {
     const had = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js').catch(() => {});
-    navigator.serviceWorker.addEventListener('controllerchange', () => { if (had) UI.toast('A new version of GSD list is ready.', () => location.reload(), 'Reload'); });
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (had || UPD.busy) updReady(); });   // a newer version has taken over: said once, with the restart on offer
   }
 } else startStore();
 render(html`<${App}/>`, document.getElementById('root'));
